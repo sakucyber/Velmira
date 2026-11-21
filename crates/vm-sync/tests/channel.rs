@@ -336,6 +336,19 @@ fn responder_rejects_an_untrusted_initiator() {
 }
 
 #[test]
+fn rejects_a_low_order_noise_ephemeral_key() {
+    let (mut client, server) = connect_pair();
+    let local = Identity::generate();
+    let peer = Identity::generate();
+    client.write_all(&32_u16.to_be_bytes()).unwrap();
+    client.write_all(&[0; 32]).unwrap();
+    assert!(matches!(
+        Channel::connect(server, Role::Responder, &local.private, &peer.public),
+        Err(ChannelError::Noise(snow::Error::Dh))
+    ));
+}
+
+#[test]
 fn a_changed_ciphertext_is_rejected() {
     let (client, server) = connect_pair();
     let client_key = generate_keypair().unwrap();

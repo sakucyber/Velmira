@@ -220,6 +220,137 @@ fn invalid_legacy_chapter_rolls_back_completed_inserts() {
 }
 
 #[test]
+fn android_library_migration_preserves_offline_reading_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let backup = temp.path().join("android-backup");
+    fs::create_dir_all(backup.join("databases")).unwrap();
+    let source = backup.join("databases/velmira-local-reader.db");
+    let old = Connection::open(&source).unwrap();
+    old.execute_batch(
+        "CREATE TABLE books(id TEXT PRIMARY KEY, sha TEXT UNIQUE, json TEXT NOT NULL, archived INTEGER);
+         CREATE TABLE chapters(book TEXT, idx INTEGER, json TEXT NOT NULL, PRIMARY KEY(book, idx));
+         CREATE TABLE records(kind TEXT, id TEXT, book TEXT, json TEXT NOT NULL, PRIMARY KEY(kind, id));",
+    )
+    .unwrap();
+    for (id, format, archive) in [
+        ("b_text", "txt", None),
+        ("b_epub", "epub", Some(50)),
+        ("b_comic", "cbz", None),
+    ] {
+        let book = serde_json::json!({
+            "id": id, "format": format, "title": id, "author": "作者",
+            "created_at": 20, "encoding": "UTF-8", "chapter_count": 1,
+        });
+        let chapter = serde_json::json!({
+            "book_id": id, "idx": 0, "title": "第一章", "chars": 3,
+            "paragraphs": ["月🌕亮"], "illustrations": [],
+        });
+        old.execute(
+            "INSERT INTO books VALUES (?1, ?2, ?3, ?4)",
+            params![
+                id,
+                format!("{:x}", Sha256::digest(id)),
+                book.to_string(),
+                archive
+            ],
+        )
+        .unwrap();
+        if format != "cbz" {
+            old.execute(
+                "INSERT INTO chapters VALUES (?1, 0, ?2)",
+                params![id, chapter.to_string()],
+            )
+            .unwrap();
+        }
+    }
+    let records = [
+        (
+            "progress",
+            "b_text",
+            r#"{"chapter":0,"para":0,"offset":2,"updated_at":34,"percent":0.5}"#,
+        ),
+        (
+            "bookmark",
+            "bm_good",
+            r#"{"chapter":0,"para":0,"offset":1,"label":"书签","created_at":30}"#,
+        ),
+        (
+            "bookmark",
+            "bm_bad",
+            r#"{"chapter":0,"para":1,"offset":1,"created_at":30}"#,
+        ),
+        (
+            "annotation",
+            "an_good",
+            r#"{"chapter":0,"para":0,"start_offset":1,"end_offset":2,"text":"🌕","note":"阅读笔记","color":"blue","created_at":31,"updated_at":32}"#,
+        ),
+        (
+            "annotation",
+            "an_bad",
+            r#"{"chapter":0,"para":0,"start_offset":1,"end_offset":2,"text":"月","color":"blue","created_at":31,"updated_at":32}"#,
+        ),
+    ];
+    for (kind, id, json) in records {
+        old.execute(
+            "INSERT INTO records VALUES (?1, ?2, 'b_text', ?3)",
+            params![kind, id, json],
+        )
+        .unwrap();
+    }
+    drop(old);
+    let original = fs::read(&source).unwrap();
+    let mut db = database::open(&temp.path().join("velmira.db")).unwrap();
+    let blobs = temp.path().join("comic-blobs");
+    let report = legacy::migrate(&mut db, &blobs, &backup).unwrap();
+    assert_eq!(
+        report,
+        legacy::MigrationReport {
+            books: 2,
+            progress: 1,
+            bookmarks: 1,
+            annotations: 1,
+            skipped_books: 1,
+            skipped_positions: 2,
+            ..legacy::MigrationReport::default()
+        }
+    );
+    let (active, _) = database::list_books(&db, 0).unwrap();
+    assert_eq!(active.len(), 1);
+    let text = &active[0];
+    assert_eq!(text.title, "b_text");
+    assert_eq!(text.progress.unwrap().off, 2);
+    assert_eq!(
+        reading_marks::list_bookmarks(&db, &text.id, 0).unwrap().0[0]
+            .label
+            .as_deref(),
+        Some("书签")
+    );
+    assert_eq!(
+        reading_marks::list_annotations(&db, &text.id, 0).unwrap()[0].text,
+        "🌕"
+    );
+    let filter = ShelfFilter {
+        status: ShelfStatus::Removed,
+        ..ShelfFilter::default()
+    };
+    let (removed, _) = database::list_shelf(&db, 0, &filter).unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].format, BookFormat::Epub);
+    assert_eq!(
+        database::chapter(&db, &removed[0].id, 0)
+            .unwrap()
+            .paragraphs,
+        ["月🌕亮"]
+    );
+    assert!(
+        legacy::migrate(&mut db, &blobs, &source)
+            .unwrap()
+            .already_migrated
+    );
+    assert_eq!(fs::read(source).unwrap(), original);
+}
+
+#[test]
 fn legacy_comic_migration_retries_missing_or_changed_archive_after_v1() {
     let temp = tempfile::tempdir().unwrap();
     let legacy_dir = temp.path().join("legacy");
