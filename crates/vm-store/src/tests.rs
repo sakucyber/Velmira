@@ -1,6 +1,7 @@
 use std::{fs, io::Write, time::Duration};
 
 use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
 use vm_core::{BookFormat, ImportedChapter, ImportedText, Loc, TxtEncoding};
 
 use crate::{database, legacy, reading_marks, AnnotationColor, Command, Error, Event, Store};
@@ -166,7 +167,8 @@ fn imports_legacy_text_positions_once_without_writing_source() {
     }
     let original = fs::read(&path).unwrap();
     let mut db = database::open(&temp.path().join("velmira.db")).unwrap();
-    let report = legacy::migrate(&mut db, temp.path()).unwrap();
+    let blobs = temp.path().join("comic-blobs");
+    let report = legacy::migrate(&mut db, &blobs, temp.path()).unwrap();
     assert_eq!(
         report,
         legacy::MigrationReport {
@@ -176,7 +178,8 @@ fn imports_legacy_text_positions_once_without_writing_source() {
             progress: 1,
             skipped_books: 1,
             skipped_positions: 1,
-            already_migrated: false,
+            pending_comics: 1,
+            ..legacy::MigrationReport::default()
         }
     );
     let (books, _) = database::list_books(&db, 0).unwrap();
@@ -186,7 +189,10 @@ fn imports_legacy_text_positions_once_without_writing_source() {
         database::chapter(&db, &books[0].id, 0).unwrap().paragraphs,
         ["月🌕亮"]
     );
-    assert!(legacy::migrate(&mut db, &path).unwrap().already_migrated);
+    let repeated = legacy::migrate(&mut db, &blobs, &path).unwrap();
+    assert_eq!(repeated.books, 0);
+    assert_eq!(repeated.pending_comics, 1);
+    assert_eq!(repeated.progress, 0);
     assert_eq!(fs::read(path).unwrap(), original);
 }
 
@@ -209,8 +215,122 @@ fn invalid_legacy_chapter_rolls_back_completed_inserts() {
         .unwrap();
     }
     let mut db = database::open(&temp.path().join("velmira.db")).unwrap();
-    assert!(legacy::migrate(&mut db, &path).is_err());
+    assert!(legacy::migrate(&mut db, &temp.path().join("comic-blobs"), &path).is_err());
     assert!(database::list_books(&db, 0).unwrap().0.is_empty());
+}
+
+#[test]
+fn legacy_comic_migration_retries_missing_or_changed_archive_after_v1() {
+    let temp = tempfile::tempdir().unwrap();
+    let legacy_dir = temp.path().join("legacy");
+    let exports = legacy_dir.join("exports");
+    fs::create_dir_all(&exports).unwrap();
+    let source = legacy_dir.join("app.db");
+    let archive = exports.join("edition_sample.cbz");
+    let bytes = include_bytes!("../../../samples/demo-comic.cbz");
+    let mut expected =
+        vm_format::CbzReader::new(std::io::Cursor::new(bytes), "sample.cbz").unwrap();
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    let old = Connection::open(&source).unwrap();
+    old.execute_batch(
+        "CREATE TABLE books(id, title, author, format, sha256, encoding, chapter_count, created_at, file_path);
+         CREATE TABLE chapters(book_id, idx, title, paras_json);
+         CREATE TABLE library_state(book_id);
+         CREATE TABLE progress(book_id, chapter, para, offset, updated_at);
+         INSERT INTO books VALUES ('txt_a','Original',NULL,'txt','legacy-text','utf-8',1,22,NULL);
+         INSERT INTO chapters VALUES ('txt_a',0,'First','[\"Text\"]');
+         INSERT INTO library_state VALUES ('comic_a');
+         INSERT INTO progress VALUES ('comic_a',1,0,0,30);",
+    )
+    .unwrap();
+    old.execute(
+        "INSERT INTO books VALUES ('comic_a','Old comic','Old author','cbz',?1,NULL,?2,14,?3)",
+        params![
+            digest,
+            expected.pages().len(),
+            r"Q:\\CopiedBooks\\exports\\edition_sample.cbz"
+        ],
+    )
+    .unwrap();
+    drop(old);
+    let original = fs::read(&source).unwrap();
+    let mut db = database::open(&temp.path().join("velmira.db")).unwrap();
+    let blobs = temp.path().join("comic-blobs");
+    let source_key = fs::canonicalize(&source).unwrap();
+    let source_key = source_key.to_str().unwrap();
+    // Simulate a native book already linked by the earlier text-only migrator.
+    let (text, _) = database::insert_text(&mut db, sample(), BookFormat::Txt, None).unwrap();
+    db.execute(
+        "INSERT INTO legacy_book VALUES (?1, 'txt_a', ?2)",
+        params![source_key, text.id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO meta VALUES (?1, '1')",
+        [format!("migrated_from:v1-text:{source_key}")],
+    )
+    .unwrap();
+
+    for wrong_archive in [None, Some(b"modified contents".as_slice())] {
+        if let Some(contents) = wrong_archive {
+            fs::write(&archive, contents).unwrap();
+        }
+        let report = legacy::migrate(&mut db, &blobs, &source).unwrap();
+        assert_eq!(report.pending_comics, 1);
+        assert_eq!(report.books, 0);
+        assert_eq!(
+            database::list_books(&db, 0).unwrap().0.as_slice(),
+            std::slice::from_ref(&text)
+        );
+    }
+
+    fs::write(&archive, bytes).unwrap();
+    let report = legacy::migrate(&mut db, &blobs, &legacy_dir).unwrap();
+    assert_eq!(report.books, 1);
+    assert_eq!(report.progress, 1);
+    assert_eq!(report.pending_comics, 0);
+    assert!(
+        legacy::migrate(&mut db, &blobs, &source)
+            .unwrap()
+            .already_migrated
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(fs::read(&archive).unwrap(), bytes);
+
+    let (removed, _) = database::list_shelf(
+        &db,
+        0,
+        &ShelfFilter {
+            status: ShelfStatus::Removed,
+            ..ShelfFilter::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(removed.len(), 1);
+    let book = &removed[0];
+    assert_eq!(book.title, "Old comic");
+    assert_eq!(
+        book.progress,
+        Some(Loc {
+            chapter: 1,
+            para: 0,
+            off: 0
+        })
+    );
+    let metadata = db
+        .query_row(
+            "SELECT author, added_at FROM book WHERE id = ?1",
+            [&book.id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap();
+    assert_eq!(metadata, ("Old author".into(), 14));
+    fs::remove_file(&archive).unwrap();
+    let page = crate::comics::ComicReader::default()
+        .read_page(&db, &blobs, &book.id, 1)
+        .unwrap();
+    assert_eq!(page.bytes, expected.read_page(1).unwrap());
+    assert!(crate::covers::exists(&db, &book.id).unwrap());
 }
 
 #[test]
@@ -439,35 +559,8 @@ fn epub_import_skips_invalid_cover_then_stores_two_webp_sizes() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("library.db");
     let epub = temp.path().join("book.epub");
-    let mut comic = vm_format::CbzReader::new(
-        std::io::Cursor::new(include_bytes!("../../../samples/demo-comic.cbz")),
-        "comic.cbz",
-    )
-    .unwrap();
-    let image = comic.read_page(0).unwrap();
-    {
-        let mut zip = zip::ZipWriter::new(fs::File::create(&epub).unwrap());
-        let members: [(&str, &[u8]); 6] = [
-            ("mimetype", b"application/epub+zip"),
-            ("META-INF/container.xml", br#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#),
-            ("book.opf", br#"<package>
-              <metadata><title>Cover test</title><creator>Author</creator><meta name="cover" content="bad"/></metadata>
-              <manifest>
-                <item id="bad" href="bad.png" media-type="image/png"/>
-                <item id="good" href="cover.png" media-type="image/png" properties="cover-image"/>
-                <item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/>
-              </manifest><spine><itemref idref="chapter"/></spine></package>"#),
-            ("chapter.xhtml", b"<html><body><h1>Chapter</h1><p>Content for reading.</p></body></html>"),
-            ("bad.png", b"not an image"),
-            ("cover.png", &image),
-        ];
-        for (member, bytes) in members {
-            zip.start_file(member, zip::write::SimpleFileOptions::default())
-                .unwrap();
-            zip.write_all(bytes).unwrap();
-        }
-        zip.finish().unwrap();
-    }
+    write_epub_with_cover(&epub);
+
     let store = Store::spawn(path.clone(), || {}).unwrap();
     let next = || store.events().recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(matches!(next(), Event::Ready));
@@ -496,6 +589,198 @@ fn epub_import_skips_invalid_cover_then_stores_two_webp_sizes() {
     ));
     assert_cover_dimensions(&reopened, &book_id, CoverSize::Shelf, (400, 600));
     assert_cover_dimensions(&reopened, &book_id, CoverSize::Detail, (800, 1200));
+}
+
+fn write_epub_with_cover(epub: &std::path::Path) {
+    let mut comic = vm_format::CbzReader::new(
+        std::io::Cursor::new(include_bytes!("../../../samples/demo-comic.cbz")),
+        "comic.cbz",
+    )
+    .unwrap();
+    let image = comic.read_page(0).unwrap();
+    {
+        let mut zip = zip::ZipWriter::new(fs::File::create(epub).unwrap());
+        let members: [(&str, &[u8]); 6] = [
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", br#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#),
+            ("book.opf", br#"<package>
+              <metadata><title>Cover test</title><creator>Author</creator><meta name="cover" content="bad"/></metadata>
+              <manifest>
+                <item id="bad" href="bad.png" media-type="image/png"/>
+                <item id="good" href="cover.png" media-type="image/png" properties="cover-image"/>
+                <item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/>
+              </manifest><spine><itemref idref="chapter"/></spine></package>"#),
+            ("chapter.xhtml", b"<html><body><h1>Chapter</h1><p>Content for reading.</p></body></html>"),
+            ("bad.png", b"not an image"),
+            ("cover.png", &image),
+        ];
+        for (member, bytes) in members {
+            zip.start_file(member, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+}
+
+#[test]
+fn legacy_epub_migration_recovers_cover_for_original_native_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("app.db");
+    let books = temp.path().join("books");
+    fs::create_dir(&books).unwrap();
+    let epub = books.join("b_ebook.epub");
+    write_epub_with_cover(&epub);
+    let digest = format!("{:x}", Sha256::digest(fs::read(&epub).unwrap()));
+    let old = Connection::open(&source).unwrap();
+    old.execute_batch(
+        "CREATE TABLE books(id, title, author, format, sha256, encoding, chapter_count, created_at, file_path);
+         CREATE TABLE chapters(book_id, idx, title, paras_json);",
+    )
+    .unwrap();
+    old.execute(
+        "INSERT INTO books VALUES ('b_ebook','Old title',NULL,'epub',?1,NULL,1,21,'/previous/data/books/b_ebook.epub')",
+        [&digest],
+    )
+    .unwrap();
+    drop(old);
+
+    let mut db = database::open(&temp.path().join("velmira.db")).unwrap();
+    let (native, _) = database::insert_text(&mut db, sample(), BookFormat::Epub, None).unwrap();
+    let source_key = fs::canonicalize(&source).unwrap();
+    let source_key = source_key.to_str().unwrap();
+    db.execute(
+        "INSERT INTO legacy_book VALUES (?1,'b_ebook',?2)",
+        params![source_key, native.id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO meta VALUES (?1,'1')",
+        [format!("migrated_from:v1-text:{source_key}")],
+    )
+    .unwrap();
+    let blobs = temp.path().join("comic-blobs");
+    let report = legacy::migrate(&mut db, &blobs, temp.path()).unwrap();
+    assert_eq!(report.books, 0);
+    assert_eq!(report.covers, 1);
+    assert_eq!(database::summary(&db, &native.id).unwrap(), native);
+    fs::remove_file(epub).unwrap();
+    for size in [CoverSize::Shelf, CoverSize::Detail] {
+        assert!(crate::covers::read(&db, &native.id, size)
+            .unwrap()
+            .is_some());
+    }
+    assert!(
+        legacy::migrate(&mut db, &blobs, &source)
+            .unwrap()
+            .already_migrated
+    );
+}
+
+#[test]
+fn epub_illustrations_preserve_anchors_and_read_after_reimport() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("illustrated.epub");
+    let mut sample = vm_format::CbzReader::new(
+        std::io::Cursor::new(include_bytes!("../../../samples/demo-comic.cbz")),
+        "sample.cbz",
+    )
+    .unwrap();
+    let image = sample.read_page(0).unwrap();
+    let mut zip = zip::ZipWriter::new(fs::File::create(&source).unwrap());
+    let members: [(&str, &[u8]); 6] = [
+        (
+            "META-INF/container.xml",
+            br#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+        ),
+        (
+            "book.opf",
+            br#"<package><metadata><title>Illustrated</title></metadata>
+          <manifest><item id="body" href="one.xhtml" media-type="application/xhtml+xml"/>
+          <item id="picture" href="cover.png" media-type="image/png"/>
+          <item id="copy" href="copy.png" media-type="image/png"/>
+          <item id="bad" href="bad.png" media-type="image/png"/></manifest>
+          <spine><itemref idref="body"/></spine></package>"#,
+        ),
+        (
+            "one.xhtml",
+            br#"<html><body><h1>Chapter</h1><img src="cover.png" alt="First"/><p>One.</p>
+          <img src="bad.png" alt="Broken"/><img src="copy.png" alt="Second"/><p>Two.</p>
+          <img src="cover.png" alt="Third"/></body></html>"#,
+        ),
+        ("cover.png", &image),
+        ("copy.png", &image),
+        ("bad.png", b"not an image"),
+    ];
+    for (member, bytes) in members {
+        zip.start_file(member, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+
+    let path = temp.path().join("velmira.db");
+    let mut db = database::open(&path).unwrap();
+    let parsed = vm_format::read_epub(&source).unwrap();
+    let (preview, _) =
+        database::insert_text(&mut db, parsed.text, BookFormat::Epub, parsed.author).unwrap();
+    assert!(crate::illustrations::list(&db, &preview.id, 0)
+        .unwrap()
+        .is_empty());
+    let (book, duplicate) = crate::covers::import_epub(&mut db, &source).unwrap();
+    assert!(duplicate);
+    assert_eq!(book.id, preview.id);
+    assert!(crate::covers::import_epub(&mut db, &source).unwrap().1);
+    let blobs: i64 = db
+        .query_row("SELECT count(*) FROM epub_image", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(blobs, 1);
+    drop(db);
+    fs::remove_file(source).unwrap();
+
+    let store = Store::spawn(path, || {}).unwrap();
+    let next = || store.events().recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(next(), Event::Ready));
+    store
+        .send(Command::ListIllustrations {
+            book_id: book.id.clone(),
+            chapter: 0,
+        })
+        .unwrap();
+    let Event::Illustrations {
+        chapter,
+        illustrations,
+        ..
+    } = next()
+    else {
+        panic!("expected EPUB illustration anchors");
+    };
+    assert_eq!(chapter, 0);
+    assert_eq!(
+        illustrations
+            .iter()
+            .map(|a| (a.ordinal, a.before_para, a.alt.as_str()))
+            .collect::<Vec<_>>(),
+        [(0, 0, "First"), (1, 1, "Second"), (2, 2, "Third")]
+    );
+    store
+        .send(Command::ReadIllustration {
+            book_id: book.id,
+            chapter: 0,
+            ordinal: 2,
+        })
+        .unwrap();
+    let Event::IllustrationRead {
+        ordinal,
+        image: read,
+        ..
+    } = next()
+    else {
+        panic!("expected stored EPUB illustration");
+    };
+    assert_eq!(ordinal, 2);
+    assert_eq!(read.media_type, "image/png");
+    assert_eq!(read.bytes, image);
 }
 
 #[test]

@@ -10,6 +10,7 @@ blake3 = "1.8"
 crossbeam-channel = "0.5"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 vm-core = { path = "../vm-core" }
