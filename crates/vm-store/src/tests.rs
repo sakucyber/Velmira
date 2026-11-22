@@ -25,6 +25,182 @@ fn sample() -> ImportedText {
 }
 
 #[test]
+fn synchronization_progress_uses_read_time_and_orders_local_clock_adjustments() {
+    use vm_sync::{Change, DeviceId};
+
+    use crate::Replication;
+
+    let older_dir = tempfile::tempdir().unwrap();
+    let newer_dir = tempfile::tempdir().unwrap();
+    let mut older_db = database::open(&older_dir.path().join("velmira.db")).unwrap();
+    let mut newer_db = database::open(&newer_dir.path().join("velmira.db")).unwrap();
+    let (book, _) = database::insert_text(&mut older_db, sample(), BookFormat::Txt, None).unwrap();
+    database::insert_text(&mut newer_db, sample(), BookFormat::Txt, None).unwrap();
+    let mut older = Replication::open(older_dir.path(), DeviceId([1; 16])).unwrap();
+    let mut newer = Replication::open(newer_dir.path(), DeviceId([2; 16])).unwrap();
+    let further = Loc {
+        chapter: 0,
+        para: 0,
+        off: 4,
+    };
+    let closer = Loc { off: 2, ..further };
+    let earlier = Loc { off: 1, ..further };
+    reading_marks::add_bookmark(&mut older_db, &book.id, further, None).unwrap();
+    older.snapshot().unwrap();
+
+    let write_progress_at = |db: &Connection, loc: Loc, seconds: i64| {
+        database::save_progress(db, &book.id, &loc).unwrap();
+        db.execute(
+            "UPDATE progress SET updated_at=?1 WHERE book_id=?2",
+            params![seconds, book.id],
+        )
+        .unwrap();
+    };
+    write_progress_at(&older_db, further, 100);
+    write_progress_at(&newer_db, closer, 500);
+    let older_log = older.snapshot().unwrap();
+    let newer_log = newer.snapshot().unwrap();
+    let operations = |log: &vm_sync::OperationLog| log.operations().cloned().collect::<Vec<_>>();
+    older.ingest(&operations(&newer_log)).unwrap();
+    newer.ingest(&operations(&older_log)).unwrap();
+    for db in [&older_db, &newer_db] {
+        assert_eq!(
+            database::summary(db, &book.id).unwrap().progress,
+            Some(closer)
+        );
+    }
+
+    write_progress_at(&newer_db, earlier, 499);
+    let log = newer.snapshot().unwrap();
+    assert_eq!(log.reading_state().progress.get(&book.id), Some(&earlier));
+    let newer_progress: Vec<_> = log
+        .operations()
+        .filter(|op| op.id.device == DeviceId([2; 16]))
+        .filter(|op| matches!(op.change, Change::Progress { .. }))
+        .map(|op| op.clock)
+        .collect();
+    assert_eq!(newer_progress.len(), 2);
+    assert_eq!(newer_progress[0].wall_ms, 500_000);
+    assert_eq!(newer_progress[1].wall_ms, 500_000);
+    assert!(newer_progress[0] < newer_progress[1]);
+}
+
+#[test]
+fn synchronization_keeps_oversized_migrated_reading_marks_local() {
+    use vm_sync::{Change, DeviceId, OpId, Operation};
+
+    use crate::Replication;
+
+    let profile = tempfile::tempdir().unwrap();
+    let mut db = database::open(&profile.path().join("velmira.db")).unwrap();
+    let (book, _) = database::insert_text(&mut db, sample(), BookFormat::Txt, None).unwrap();
+    let loc = Loc {
+        chapter: 0,
+        para: 0,
+        off: 1,
+    };
+    let annotation = reading_marks::add_annotation(
+        &mut db,
+        &book.id,
+        loc,
+        2,
+        Some("Original"),
+        AnnotationColor::Yellow,
+    )
+    .unwrap();
+    let mut replication = Replication::open(profile.path(), DeviceId([1; 16])).unwrap();
+    let log = replication.snapshot().unwrap();
+    let original = log.operations().next().unwrap();
+    let mut change = original.change.clone();
+    if let Change::Annotation { parents, value, .. } = &mut change {
+        parents.push(original.id);
+        value.as_mut().unwrap().note = Some("Peer note".into());
+    } else {
+        panic!("expected an annotation operation");
+    }
+    let mut clock = original.clock;
+    clock.tick(clock.wall_ms, None).unwrap();
+    let long_label = "书".repeat(1024);
+    let long_note = "字".repeat(16 * 1024);
+    db.execute(
+        "INSERT INTO bookmark(book_id,chapter,para,off,label) VALUES (?1,0,0,1,?2)",
+        params![book.id, long_label],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE annotation SET note=?1 WHERE id=?2",
+        params![long_note, annotation.id],
+    )
+    .unwrap();
+    database::save_progress(&db, &book.id, &loc).unwrap();
+    replication
+        .ingest(&[Operation {
+            id: OpId {
+                device: DeviceId([2; 16]),
+                sequence: 1,
+            },
+            clock,
+            change,
+        }])
+        .unwrap();
+    assert_eq!(
+        reading_marks::list_bookmarks(&db, &book.id, 0).unwrap().0[0]
+            .label
+            .as_deref(),
+        Some(long_label.as_str())
+    );
+    assert_eq!(
+        reading_marks::list_annotations(&db, &book.id, 0).unwrap()[0]
+            .note
+            .as_deref(),
+        Some(long_note.as_str())
+    );
+    assert_eq!(replication.snapshot().unwrap().len(), 3);
+
+    db.execute("DELETE FROM annotation WHERE id=?1", [&annotation.id])
+        .unwrap();
+    reading_marks::delete_bookmark(&db, &book.id, loc).unwrap();
+    let log = replication.snapshot().unwrap();
+    assert_eq!(log.len(), 3);
+    assert_eq!(
+        reading_marks::list_annotations(&db, &book.id, 0).unwrap()[0]
+            .note
+            .as_deref(),
+        Some("Peer note")
+    );
+}
+
+#[test]
+fn synchronization_keeps_bookmark_replacements_at_the_same_position() {
+    use vm_sync::{BookmarkKey, DeviceId};
+
+    use crate::Replication;
+
+    let profile = tempfile::tempdir().unwrap();
+    let mut db = database::open(&profile.path().join("velmira.db")).unwrap();
+    let (book, _) = database::insert_text(&mut db, sample(), BookFormat::Txt, None).unwrap();
+    let loc = Loc {
+        chapter: 0,
+        para: 0,
+        off: 1,
+    };
+    reading_marks::add_bookmark(&mut db, &book.id, loc, Some("Imported")).unwrap();
+    let mut replication = Replication::open(profile.path(), DeviceId([1; 16])).unwrap();
+    replication.snapshot().unwrap();
+    reading_marks::delete_bookmark(&db, &book.id, loc).unwrap();
+    reading_marks::add_bookmark(&mut db, &book.id, loc, None).unwrap();
+
+    let log = replication.snapshot().unwrap();
+    assert_eq!(log.len(), 3);
+    assert_eq!(
+        log.reading_state()
+            .bookmarks
+            .get(&BookmarkKey { book: book.id, loc }),
+        Some(&None)
+    );
+}
+
+#[test]
 fn worker_persists_book_and_unicode_reading_position() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("profile").join("velmira.db");
@@ -311,6 +487,7 @@ fn android_library_migration_preserves_offline_reading_records() {
             annotations: 1,
             skipped_books: 1,
             skipped_positions: 2,
+            pending_comics: 1,
             ..legacy::MigrationReport::default()
         }
     );
@@ -345,7 +522,8 @@ fn android_library_migration_preserves_offline_reading_records() {
     assert!(
         legacy::migrate(&mut db, &blobs, &source)
             .unwrap()
-            .already_migrated
+            .pending_comics
+            == 1
     );
     assert_eq!(fs::read(source).unwrap(), original);
 }
@@ -474,18 +652,19 @@ fn native_marks_use_unicode_locations_and_revision_checks() {
         off: 1,
     };
     let original = reading_marks::add_bookmark(&mut db, &book.id, loc, Some("bookmark")).unwrap();
-    let repeated =
-        reading_marks::add_bookmark(&mut db, &book.id, Loc { off: 2, ..loc }, None).unwrap();
+    let repeated = reading_marks::add_bookmark(&mut db, &book.id, loc, None).unwrap();
     assert_eq!(repeated, original);
     assert_eq!(
         reading_marks::list_bookmarks(&db, &book.id, 0).unwrap().0,
         [original]
     );
+    let second =
+        reading_marks::add_bookmark(&mut db, &book.id, Loc { off: 2, ..loc }, None).unwrap();
     reading_marks::delete_bookmark(&db, &book.id, loc).unwrap();
-    assert!(reading_marks::list_bookmarks(&db, &book.id, 0)
-        .unwrap()
-        .0
-        .is_empty());
+    assert_eq!(
+        reading_marks::list_bookmarks(&db, &book.id, 0).unwrap().0,
+        [second]
+    );
 
     let original = reading_marks::add_annotation(
         &mut db,

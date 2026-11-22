@@ -1,4 +1,4 @@
-use vm_text::{LayoutError, Loc, PageBox, Paginator};
+use vm_text::{IllustrationAnchor, LayoutError, Loc, PageBox, Paginator};
 
 const FONT: &[u8] = include_bytes!("fixtures/NotoSansSC-test.ttf");
 const TEXT: &str = "中文阅读小说，春风山水。明月长夜，书香江湖！小说阅读，中文。";
@@ -43,6 +43,71 @@ fn chinese_pages_remap_by_character_after_resize() {
         }),
         None
     );
+}
+
+#[test]
+fn epub_illustrations_reserve_page_space_and_preserve_text_offsets() {
+    let mut engine = paginator();
+    let paragraphs = ["明月", "春风\n阅读"];
+    let anchors = [
+        IllustrationAnchor {
+            ordinal: 3,
+            before_para: 2,
+        },
+        IllustrationAnchor {
+            ordinal: 9,
+            before_para: 8,
+        },
+        IllustrationAnchor {
+            ordinal: 1,
+            before_para: 1,
+        },
+    ];
+    let layout = engine
+        .paginate_with_illustrations(7, &paragraphs, page(120.0, 90.0), false, &anchors)
+        .unwrap();
+    let first = Loc {
+        chapter: 7,
+        para: 0,
+        off: 0,
+    };
+    let second = Loc { para: 1, ..first };
+    let tail = Loc { para: 2, ..first };
+    assert_eq!(layout.page_count(), 3);
+    assert_eq!(layout.illustrations(0)[0].ordinal, 1);
+    assert_eq!(layout.illustrations(0)[0].rect.y, 28.0);
+    assert_eq!(layout.page_for(second), Some(1));
+    assert_eq!(layout.hit_test(1, 0.0, 5.0), Some(second));
+    assert_eq!(layout.page_for(tail), Some(2));
+    assert_eq!(layout.illustrations(2)[0].ordinal, 3);
+    assert_eq!(layout.hit_test(2, 0.0, 5.0), Some(tail));
+    assert!(layout.illustrations(3).is_empty());
+    assert_eq!(layout.page_for(Loc { off: 1, ..tail }), None);
+}
+
+#[test]
+fn image_only_epub_chapter_keeps_a_valid_start_location() {
+    let paragraphs: [&str; 0] = [];
+    let layout = paginator()
+        .paginate_with_illustrations(
+            4,
+            &paragraphs,
+            page(150.0, 90.0),
+            false,
+            &[IllustrationAnchor {
+                ordinal: 3,
+                before_para: 0,
+            }],
+        )
+        .unwrap();
+    let start = Loc {
+        chapter: 4,
+        para: 0,
+        off: 0,
+    };
+    assert_eq!(layout.page_count(), 1);
+    assert_eq!(layout.page_for(start), Some(0));
+    assert_eq!(layout.illustrations(0)[0].ordinal, 3);
 }
 
 #[test]

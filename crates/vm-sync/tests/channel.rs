@@ -6,7 +6,7 @@ use vm_core::Loc;
 use vm_sync::{
     exchange, generate_keypair, Annotation, AnnotationColor, AnnotationKey, Change, Channel,
     ChannelError, Clock, Cursor, DeviceId, ExchangeError, Frame, OpId, Operation, OperationLog,
-    Role,
+    Role, TimedStream,
 };
 
 fn connect_pair() -> (TcpStream, TcpStream) {
@@ -20,6 +20,20 @@ fn connect_pair() -> (TcpStream, TcpStream) {
         stream.set_nodelay(true).unwrap();
     }
     (client, server)
+}
+
+#[test]
+fn timed_stream_rejects_an_expired_deadline_before_reading_or_writing() {
+    let (client, _server) = connect_pair();
+    let mut stream = TimedStream::new(client, std::time::Instant::now(), Duration::from_secs(5));
+    assert_eq!(
+        stream.read(&mut [0; 1]).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert_eq!(
+        stream.write(&[1]).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
 }
 
 struct Identity {
