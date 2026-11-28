@@ -1,9 +1,50 @@
-/target/
-/dist/
-/data/
-/.tmp/
-/.toolchains/
-.env
-*.db
-*.db-shm
-*.db-wal
+# 运行时数据（书库/媒体/数据库，不入库）
+data/
+
+# 本地测试素材（版权内容不入库；测试脚本运行时自动取 book/ 第一本）
+book/
+
+# 临时文件
+.tmp/
+*.log
+*.pyc
+__pycache__/
+.venv/
+node_modules/
+
+# 自动化证据（可重新生成）
+tests/*_result.json
+tests/screenshots/
+tests/*.log
+
+# 内部工作记录
+.workbuddy/
+
+# 系统
+.DS_Store
+Thumbs.db
+*.log.err
+# 桌面构建产物与本机工具链
+desktop/Velmira.exe
+desktop/build/
+backend/Velmira-backend.exe
+backend/Velmira-backend/
+backend/build/
+.toolchains/
+mygo/
+# 验证运行时生成物（可重新生成）
+tests/m1_state.json
+tests/fixtures/
+# Android 构建产物与本地签名密钥
+*.apk
+*.apk.idsig
+*.exe
+Velmira-desktop-*.zip
+android/build/
+android/keystore/
+dist/
+# 本地设计/交接过程材料（只留本地，不入库）
+.oil-ui/
+/docs/HANDOFF.md
+/docs/HANDOFF-*.md
+/docs/handoff-*/

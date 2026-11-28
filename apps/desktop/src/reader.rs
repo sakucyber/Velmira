@@ -40,6 +40,7 @@ struct ChapterRequest {
 
 struct PageTurn {
     previous: TextureHandle,
+    scale: f32,
     theme: Theme,
     direction: f32,
     start: f64,
@@ -65,11 +66,81 @@ struct InlineDecode {
 struct TouchGesture {
     active: Vec<(egui::TouchDeviceId, egui::TouchId)>,
     start: Option<egui::Pos2>,
+    tap: Option<egui::Pos2>,
 }
 
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct SelectionGesture {
+    press: Option<(egui::Pos2, f64)>,
+    selecting: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl SelectionGesture {
+    const HOLD: f64 = 0.38;
+
+    fn update(
+        &mut self,
+        input: &egui::InputState,
+        area: egui::Rect,
+        enabled: bool,
+    ) -> Option<(egui::Pos2, egui::Pos2)> {
+        if !enabled || input.multi_touch().is_some() {
+            *self = Self::default();
+            return None;
+        }
+        if input.pointer.button_pressed(PointerButton::Primary) {
+            self.press = input
+                .pointer
+                .press_origin()
+                .filter(|pos| area.contains(*pos))
+                .map(|pos| (pos, input.time));
+            self.selecting = false;
+        }
+        let (origin, started) = self.press?;
+        let point = input
+            .pointer
+            .latest_pos()
+            .or_else(|| {
+                input.events.iter().rev().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        ..
+                    } => Some(*pos),
+                    _ => None,
+                })
+            })
+            .unwrap_or(origin);
+        if !self.selecting {
+            if input.time - started >= Self::HOLD {
+                self.selecting = true;
+            } else if point.distance(origin) > 10.0 {
+                self.press = None;
+            }
+        }
+        let selection = self.selecting.then_some((origin, point));
+        if !input.pointer.primary_down() {
+            *self = Self::default();
+        }
+        selection
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Navigation {
     Page(i8),
     Chapter(i8),
+    Tools,
+}
+
+fn tap_navigation(canvas: egui::Rect, x: f32, center_opens_tools: bool) -> Navigation {
+    if center_opens_tools && (x - canvas.center().x).abs() <= canvas.width() * 0.20 {
+        Navigation::Tools
+    } else {
+        Navigation::Page(if x < canvas.center().x { -1 } else { 1 })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,19 +151,27 @@ enum Theme {
 }
 
 impl Theme {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Paper => "paper",
+            Self::White => "light",
+            Self::Night => "dark",
+        }
+    }
+
     fn colors(self) -> (Color32, Color32) {
         match self {
             Self::Paper => (
-                Color32::from_rgb(248, 241, 223),
-                Color32::from_rgb(53, 47, 38),
+                Color32::from_rgb(247, 244, 238),
+                Color32::from_rgb(28, 27, 25),
             ),
             Self::White => (
-                Color32::from_rgb(255, 255, 253),
-                Color32::from_rgb(34, 35, 33),
+                Color32::from_rgb(255, 253, 249),
+                Color32::from_rgb(28, 27, 25),
             ),
             Self::Night => (
-                Color32::from_rgb(36, 42, 45),
-                Color32::from_rgb(231, 224, 210),
+                Color32::from_rgb(20, 22, 26),
+                Color32::from_rgb(236, 234, 228),
             ),
         }
     }
@@ -104,20 +183,64 @@ pub struct Shown {
     pub raster_ms: f64,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct PageGeometry {
+    page: PageBox,
+    scale: f32,
+    gutter: Option<u32>,
+}
+
+impl PageGeometry {
+    fn new(available: egui::Vec2, font: f32, density: f32) -> Self {
+        let gutter = (available.x * 0.055).clamp(44.0, 112.0);
+        let double = available.x >= 1120.0_f32.max(font * 46.0);
+        let column_width = (font * 39.0).clamp(610.0, 950.0);
+        let width = if double {
+            column_width * 2.0 + gutter
+        } else {
+            column_width
+        };
+        let size = egui::vec2(available.x.min(width), available.y).max(egui::Vec2::splat(104.0));
+        // Keep native raster buffers within the paginator's pixel budget on
+        // high-DPI / ultrawide displays without reducing the logical viewport.
+        let scale = density
+            .clamp(1.0, 2.0)
+            .min(4096.0 / size.x.max(size.y))
+            .min((4_194_304.0 / (size.x * size.y)).sqrt());
+        Self {
+            page: PageBox {
+                width: (size.x * scale).floor(),
+                height: (size.y * scale).floor(),
+                font_size: font * scale,
+                line_height: font * 1.55 * scale,
+            },
+            scale,
+            gutter: double.then_some((gutter * scale).round() as u32),
+        }
+    }
+}
+
 pub struct Reader {
     worker: LayoutWorker,
     book: Option<ReadingBook>,
     chapter_request: Option<ChapterRequest>,
     pending: Option<Request>,
-    running: Option<(u64, Request, Theme)>,
+    running: Option<(u64, Request, Theme, f32)>,
     next_id: u64,
-    screen: Option<(u32, u32, u32, u32)>,
+    screen: Option<PageGeometry>,
+    viewport_size: Option<egui::Vec2>,
+    resize_deadline: Option<f64>,
+    render_scale: f32,
     layout_dirty: bool,
+    layout_worker_failed: bool,
     texture: Option<(TextureHandle, Theme)>,
     turn: Option<PageTurn>,
     page: usize,
     page_count: usize,
     theme: Option<Theme>,
+    follow_theme: Option<Theme>,
+    #[cfg(not(target_os = "android"))]
+    theme_changed: bool,
     font_px: f32,
     missing_glyphs: usize,
     unsaved: Option<Loc>,
@@ -125,14 +248,20 @@ pub struct Reader {
     layout: Option<Arc<PageLayout>>,
     pub annotations: Vec<Annotation>,
     selection: Option<(Loc, Loc)>,
-    mark: Option<(Loc, u32)>,
     search_highlight: Option<(Loc, String)>,
     inline: InlineImages,
     inline_decode: Option<InlineDecode>,
     touch: TouchGesture,
+    #[cfg(target_os = "android")]
+    selection_gesture: SelectionGesture,
+    selection_anchor: Option<egui::Rect>,
+    #[cfg(target_os = "android")]
+    tapped_annotation: Option<Annotation>,
+    tools_requested: bool,
 }
 
 impl Reader {
+    #[cfg(not(target_os = "android"))]
     pub fn comic_source(&self) -> Option<String> {
         let book = self.book.as_ref()?;
         let mut segments = vm_core::segments::segment_chapter(book.chapter, &book.paragraphs);
@@ -159,12 +288,19 @@ impl Reader {
             running: None,
             next_id: 0,
             screen: None,
+            viewport_size: None,
+            resize_deadline: None,
+            render_scale: 1.0,
             layout_dirty: true,
+            layout_worker_failed: false,
             texture: None,
             turn: None,
             page: 0,
             page_count: 0,
             theme: None,
+            follow_theme: None,
+            #[cfg(not(target_os = "android"))]
+            theme_changed: false,
             font_px: DEFAULT_FONT_SIZE,
             missing_glyphs: 0,
             unsaved: None,
@@ -172,11 +308,16 @@ impl Reader {
             layout: None,
             annotations: Vec::new(),
             selection: None,
-            mark: None,
             search_highlight: None,
             inline: InlineImages::default(),
             inline_decode: None,
             touch: TouchGesture::default(),
+            #[cfg(target_os = "android")]
+            selection_gesture: SelectionGesture::default(),
+            selection_anchor: None,
+            #[cfg(target_os = "android")]
+            tapped_annotation: None,
+            tools_requested: false,
         }
     }
 
@@ -201,8 +342,87 @@ impl Reader {
     pub fn loc(&self) -> Option<Loc> {
         self.book.as_ref().map(|book| book.loc)
     }
-    pub fn take_mark(&mut self) -> Option<(Loc, u32)> {
-        self.mark.take()
+    #[cfg(target_os = "android")]
+    pub fn take_tools_request(&mut self) -> bool {
+        std::mem::take(&mut self.tools_requested)
+    }
+
+    pub fn book_title(&self) -> &str {
+        self.book
+            .as_ref()
+            .map_or("", |book| book.summary.title.as_str())
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn paper_color(&self, night: bool) -> Color32 {
+        self.effective_theme(night).colors().0
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn uses_dark_paper(&self, night: bool) -> bool {
+        self.effective_theme(night) == Theme::Night
+    }
+
+    fn effective_theme(&self, night: bool) -> Theme {
+        self.theme
+            .or(self.follow_theme)
+            .unwrap_or(if night { Theme::Night } else { Theme::Paper })
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn set_follow_theme(&mut self, theme: &str) {
+        self.follow_theme = match theme {
+            "paper" => Some(Theme::Paper),
+            "light" => Some(Theme::White),
+            "dark" => Some(Theme::Night),
+            _ => None,
+        };
+    }
+
+    pub fn selection_anchor(&self) -> Option<egui::Rect> {
+        self.selection.and(self.selection_anchor)
+    }
+
+    pub fn selection_ranges(&self) -> Vec<(Loc, u32)> {
+        let Some((a, b)) = self.selection else {
+            return Vec::new();
+        };
+        let Some(book) = self.book.as_ref() else {
+            return Vec::new();
+        };
+        let (start, end) = (a.min(b), a.max(b));
+        if start.chapter != book.chapter || end.chapter != book.chapter {
+            return Vec::new();
+        }
+        (start.para..=end.para)
+            .filter_map(|para| {
+                let text = book.paragraphs.get(para as usize)?;
+                let begin = if para == start.para { start.off } else { 0 };
+                let finish = if para == end.para {
+                    end.off
+                } else {
+                    text.chars().count() as u32
+                };
+                (begin < finish).then_some((
+                    Loc {
+                        para,
+                        off: begin,
+                        ..start
+                    },
+                    finish,
+                ))
+            })
+            .collect()
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        self.selection_anchor = None;
+        self.selection.take().is_some()
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn take_tapped_annotation(&mut self) -> Option<Annotation> {
+        self.tapped_annotation.take()
     }
 
     pub fn selected_text(&self) -> Option<String> {
@@ -235,12 +455,16 @@ impl Reader {
     }
 
     pub fn preferences(&self) -> (f32, Option<&'static str>) {
-        let theme = self.theme.map(|theme| match theme {
-            Theme::Paper => "paper",
-            Theme::White => "light",
-            Theme::Night => "dark",
-        });
+        let theme = self.theme.map(Theme::name);
         (self.font_px, theme)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn take_theme_change(&mut self) -> Option<Option<&'static str>> {
+        self.theme_changed.then(|| {
+            self.theme_changed = false;
+            self.theme.map(Theme::name)
+        })
     }
 
     pub fn apply_preferences(&mut self, font: f32, theme: Option<&str>) {
@@ -263,6 +487,21 @@ impl Reader {
 
     pub fn navigation_has_focus(&self, ctx: &egui::Context) -> bool {
         self.is_open() && ctx.memory(|memory| memory.has_focus(page_surface_id()))
+    }
+
+    fn observe_viewport(&mut self, size: egui::Vec2, now: f64) -> bool {
+        if self.viewport_size != Some(size) {
+            self.viewport_size = Some(size);
+            self.resize_deadline = self.screen.is_some().then_some(now + 0.12);
+        }
+        match self.resize_deadline {
+            Some(deadline) if now < deadline => true,
+            Some(_) => {
+                self.resize_deadline = None;
+                false
+            }
+            None => false,
+        }
     }
 
     pub fn highlight_search(&mut self, loc: Loc, query: &str) {
@@ -455,6 +694,26 @@ impl Reader {
         self.inline.awaiting_list = self.is_epub();
     }
 
+    pub fn ready(&self) -> bool {
+        self.texture.is_some()
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn advance_automatically(&mut self) -> (bool, Option<(u32, bool)>) {
+        if self.pending.is_some() || self.running.is_some() || self.chapter_request.is_some() {
+            return (true, None);
+        }
+        let Some(book) = self.book.as_ref() else {
+            return (false, None);
+        };
+        let has_next =
+            self.page + 1 < self.page_count || book.chapter + 1 < book.summary.chapter_count;
+        let step = has_next
+            .then(|| self.request_navigation(Navigation::Page(1)))
+            .flatten();
+        (has_next, step)
+    }
+
     pub fn close(&mut self) {
         self.book = None;
         self.texture = None;
@@ -465,12 +724,19 @@ impl Reader {
         self.unsaved = None;
         self.page_count = 0;
         self.layout_dirty = true;
+        self.resize_deadline = None;
+        self.layout_worker_failed = false;
         self.first_page = true;
         self.missing_glyphs = 0;
         self.layout = None;
         self.annotations.clear();
-        self.selection = None;
-        self.mark = None;
+        self.clear_selection();
+        #[cfg(target_os = "android")]
+        {
+            self.tapped_annotation = None;
+            self.selection_gesture = SelectionGesture::default();
+        }
+        self.tools_requested = false;
         self.search_highlight = None;
         self.inline = InlineImages::default();
         self.touch = TouchGesture::default();
@@ -568,8 +834,19 @@ impl Reader {
 
     pub fn poll(&mut self, ctx: &egui::Context) -> Option<Result<Shown, String>> {
         self.poll_inline_images(ctx);
-        while let Ok((id, result)) = self.worker.receive.try_recv() {
-            let Some((active, request, theme)) = self.running else {
+        loop {
+            let (id, result) = match self.worker.receive.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    let running = self.running.take().is_some();
+                    let pending = self.pending.take().is_some();
+                    let failed = std::mem::take(&mut self.layout_worker_failed);
+                    return (running || pending || failed)
+                        .then(|| Err("Layout worker exited".into()));
+                }
+            };
+            let Some((active, request, theme, scale)) = self.running else {
                 continue;
             };
             if id != active {
@@ -628,6 +905,7 @@ impl Reader {
                 });
                 self.turn = self.texture.take().map(|(previous, theme)| PageTurn {
                     previous,
+                    scale: self.render_scale,
                     theme,
                     direction: f32::from(request.turn),
                     start: ctx.input(|input| input.time),
@@ -643,6 +921,7 @@ impl Reader {
                     theme,
                 ));
             }
+            self.render_scale = scale;
             self.page = rendered.index;
             self.page_count = rendered.count;
             self.missing_glyphs = rendered.missing_glyphs;
@@ -663,15 +942,19 @@ impl Reader {
                 raster_ms: rendered.raster_ms,
             }));
         }
-        None
     }
 
     fn request_navigation(&mut self, navigation: Navigation) -> Option<(u32, bool)> {
+        if navigation == Navigation::Tools {
+            self.tools_requested = true;
+            return None;
+        }
         if self.pending.is_some() || self.running.is_some() || self.chapter_request.is_some() {
             return None;
         }
         let book = self.book.as_ref()?;
         match navigation {
+            Navigation::Tools => None,
             Navigation::Chapter(step) => {
                 let chapter = book.chapter.checked_add_signed(i32::from(step))?;
                 (chapter < book.summary.chapter_count).then_some((chapter, false))
@@ -701,14 +984,18 @@ impl Reader {
         chinese: bool,
         resizing: bool,
         dialog_open: bool,
+        #[cfg(not(target_os = "android"))] keyboard_enabled: bool,
+        #[cfg(target_os = "android")] tap_area: egui::Rect,
+        #[cfg(target_os = "android")] selection_menu: Option<egui::Rect>,
     ) -> Option<(u32, bool)> {
         let tr = |zh: &'static str, en: &'static str| if chinese { zh } else { en };
         let book = self.book.as_ref()?;
         let night = ui.visuals().dark_mode;
         let p = crate::theme::palette(night);
-        let has_selection = self.selection.is_some_and(|(a, b)| a != b);
         let chapter_count = book.summary.chapter_count.max(1);
         let current_chapter = book.chapter;
+        let current_loc = book.loc;
+        #[cfg(not(target_os = "android"))]
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::Label::new(egui::RichText::new(&book.title).strong().size(20.0)).truncate(),
@@ -729,88 +1016,113 @@ impl Reader {
             ui.label(egui::RichText::new(position).size(13.0).color(p.muted));
         });
         let mut navigation = None;
-        let mut copy_requested = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(tr("上一页", "Previous")).clicked() {
-                navigation = Some(Navigation::Page(-1));
-            }
-            if self.page_count > 0 {
-                ui.label(format!("{} / {}", self.page + 1, self.page_count));
-            }
-            if ui.button(tr("下一页", "Next")).clicked() {
-                navigation = Some(Navigation::Page(1));
-            }
-            ui.separator();
-            if let Some((a, b)) = self.selection {
-                let (start, end) = (a.min(b), a.max(b));
-                if start.para == end.para
-                    && end.off > start.off
-                    && ui.button(tr("添加批注", "Add note")).clicked()
-                {
-                    self.mark = Some((start, end.off));
-                }
-            }
-            copy_requested =
-                has_selection && ui.button(tr("复制选中文字", "Copy selection")).clicked();
-            let changed = ui
-                .add(
-                    egui::Slider::new(&mut self.font_px, 12.0..=48.0)
-                        .text(tr("字号", "Font"))
-                        .step_by(0.1)
-                        .fixed_decimals(1),
-                )
-                .changed();
-            let reset = ui
-                .add_enabled(
-                    (self.font_px - DEFAULT_FONT_SIZE).abs() > 0.01,
-                    egui::Button::new(tr("恢复字号", "Reset font")),
-                )
-                .clicked();
-            if reset {
-                self.font_px = DEFAULT_FONT_SIZE;
-            }
-            if changed || reset {
-                self.layout_dirty = true;
-            }
-            egui::ComboBox::from_id_salt("reader-theme")
-                .selected_text(match self.theme {
-                    None => tr("跟随应用", "Follow app"),
-                    Some(Theme::Paper) => tr("纸色", "Paper"),
-                    Some(Theme::White) => tr("浅色", "Light"),
-                    Some(Theme::Night) => tr("深色", "Dark"),
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.theme, None, tr("跟随应用", "Follow app"));
-                    ui.selectable_value(&mut self.theme, Some(Theme::Paper), tr("纸色", "Paper"));
-                    ui.selectable_value(&mut self.theme, Some(Theme::White), tr("浅色", "Light"));
-                    ui.selectable_value(&mut self.theme, Some(Theme::Night), tr("深色", "Dark"));
+        #[cfg(target_os = "android")]
+        let keyboard_enabled = true;
+        let mobile = cfg!(target_os = "android");
+        #[cfg(not(target_os = "android"))]
+        {
+            let tokens = crate::theme::Tokens::desktop();
+            crate::ui::card(ui, p, tokens, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr("字号", "Font"));
+                    let mut step = ((self.font_px - 12.0) * 10.0).round().clamp(0.0, 360.0) as i32;
+                    let changed = ui
+                        .add_sized(
+                            [180.0, 30.0],
+                            egui::Slider::new(&mut step, 0..=360)
+                                .step_by(1.0)
+                                .show_value(false),
+                        )
+                        .changed();
+                    if changed {
+                        self.font_px = 12.0 + step as f32 / 10.0;
+                    }
+                    let value = if (self.font_px - self.font_px.round()).abs() < 0.05 {
+                        format!("{:.0} px", self.font_px.round())
+                    } else {
+                        format!("{:.1} px", self.font_px)
+                    };
+                    ui.label(egui::RichText::new(value).color(p.muted));
+                    let reset = ui
+                        .add_enabled(
+                            (self.font_px - DEFAULT_FONT_SIZE).abs() > 0.01,
+                            egui::Button::new(tr("恢复字号", "Reset font")),
+                        )
+                        .clicked();
+                    if reset {
+                        self.font_px = DEFAULT_FONT_SIZE;
+                    }
+                    if changed || reset {
+                        self.layout_dirty = true;
+                    }
+                    let theme_response = egui::ComboBox::from_id_salt("reader-theme")
+                        .selected_text(match self.theme {
+                            None => tr("跟随应用", "Follow app"),
+                            Some(Theme::Paper) => tr("纸色", "Paper"),
+                            Some(Theme::White) => tr("浅色", "Light"),
+                            Some(Theme::Night) => tr("深色", "Dark"),
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.theme,
+                                None,
+                                tr("跟随应用", "Follow app"),
+                            );
+                            ui.selectable_value(
+                                &mut self.theme,
+                                Some(Theme::Paper),
+                                tr("纸色", "Paper"),
+                            );
+                            ui.selectable_value(
+                                &mut self.theme,
+                                Some(Theme::White),
+                                tr("浅色", "Light"),
+                            );
+                            ui.selectable_value(
+                                &mut self.theme,
+                                Some(Theme::Night),
+                                tr("深色", "Dark"),
+                            );
+                        });
+                    if theme_response.response.changed() {
+                        self.theme_changed = true;
+                    }
                 });
-        });
-        if self.missing_glyphs > 0 {
+            });
+        }
+        if !mobile && self.missing_glyphs > 0 {
             ui.label(tr(
                 "部分文字缺少字形。请安装包含这些文字的系统字体。",
                 "Some glyphs are missing. Install a system font that covers this text.",
             ));
         }
         let available = ui.available_size().max(egui::Vec2::ZERO);
-        let margin = egui::vec2(24.0, 18.0);
-        let scale = ui.ctx().pixels_per_point().clamp(1.0, 2.0);
-        let bg_size = available
-            .min(egui::vec2(1080.0, 1100.0))
-            .min(egui::vec2(1600.0, 1400.0) / scale + margin * 2.0);
-        let desired = (bg_size - margin * 2.0).max(egui::vec2(104.0, 104.0));
-        let width = (desired.x * scale).floor() as u32;
-        let height = (desired.y * scale).floor() as u32;
-        let scale_key = scale.to_bits();
-        let form = (width, height, self.font_px.to_bits(), scale_key);
-        if !resizing && self.screen != Some(form) {
-            self.screen = Some(form);
+        let now = ui.input(|input| input.time);
+        let resizing = resizing || self.observe_viewport(available, now);
+        if resizing {
+            if let Some(deadline) = self.resize_deadline {
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs_f64((deadline - now).max(0.0)));
+            }
+        }
+        let margin = if mobile {
+            egui::vec2((available.x * 0.05).clamp(16.0, 28.0), 13.0)
+        } else {
+            egui::vec2((available.x * 0.04).clamp(12.0, 36.0), 14.0)
+        };
+        let footer = if mobile { 34.0 } else { 48.0 };
+        let size = egui::vec2(available.x, (available.y - footer).max(0.0));
+        let geometry = PageGeometry::new(
+            size - margin * 2.0,
+            self.font_px,
+            ui.ctx().pixels_per_point(),
+        );
+        if !resizing && self.screen != Some(geometry) {
+            self.screen = Some(geometry);
             self.layout_dirty = true;
             self.turn = None;
         }
-        let theme = self
-            .theme
-            .unwrap_or(if night { Theme::Night } else { Theme::Paper });
+        let theme = self.effective_theme(night);
         let displayed_theme = self.texture.as_ref().map_or(theme, |(_, theme)| *theme);
         if !resizing
             && (self.layout_dirty || displayed_theme != theme)
@@ -819,33 +1131,24 @@ impl Reader {
             && self.chapter_request.is_none()
         {
             self.pending = Some(Request {
-                position: Flip::Keep(book.loc),
+                position: Flip::Keep(current_loc),
                 persist_page_start: false,
                 turn: 0,
             });
         }
         if (!resizing || self.texture.is_none()) && !self.inline.awaiting_list {
-            self.submit(
-                ui.ctx(),
-                PageBox {
-                    width: width as f32,
-                    height: height as f32,
-                    font_size: self.font_px * scale,
-                    line_height: self.font_px * 1.55 * scale,
-                },
-                theme,
-            );
+            self.submit(ui.ctx(), geometry, theme);
         }
-        let (_, canvas) = ui.allocate_space(egui::vec2(available.x, bg_size.y));
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(canvas.center().x - bg_size.x / 2.0, canvas.top()),
-            bg_size,
-        );
-        let response = ui.interact(canvas, page_surface_id(), egui::Sense::click_and_drag());
+        let (_, rect) = ui.allocate_space(size);
+        #[cfg(target_os = "android")]
+        let tap_area = rect.intersect(tap_area);
+        #[cfg(not(target_os = "android"))]
+        let tap_area = rect;
+        let response = ui.interact(tap_area, page_surface_id(), egui::Sense::click_and_drag());
         let blocked = dialog_open || egui::Popup::is_any_open(ui.ctx()) || resizing;
         let (touch_page, touch_input) = ui.input(|input| {
             if input.focused {
-                self.touch.update(&input.events, rect, !blocked)
+                self.touch.update(&input.events, tap_area, !blocked)
             } else {
                 self.touch = TouchGesture::default();
                 (None, false)
@@ -859,45 +1162,78 @@ impl Reader {
         if progress.is_some_and(|progress| progress >= 1.0) {
             self.turn = None;
         }
+        #[cfg(target_os = "android")]
+        let selection_update = ui.input(|input| {
+            self.selection_gesture.update(
+                input,
+                tap_area,
+                !blocked
+                    && input.focused
+                    && self.turn.is_none()
+                    && !input
+                        .pointer
+                        .press_origin()
+                        .is_some_and(|pos| selection_menu.is_some_and(|rect| rect.contains(pos)))
+                    && !self.layout_dirty
+                    && self.running.is_none(),
+            )
+        });
+        #[cfg(target_os = "android")]
+        if self.selection_gesture.press.is_some() && selection_update.is_none() {
+            ui.ctx().request_repaint_after(Duration::from_millis(20));
+        }
+
+        let mut tap = None;
         if !blocked {
-            if !ui.ctx().wants_keyboard_input() || self.navigation_has_focus(ui.ctx()) {
+            if keyboard_enabled
+                && (!ui.ctx().wants_keyboard_input() || self.navigation_has_focus(ui.ctx()))
+            {
                 navigation = ui.input(|input| keyboard_navigation(input).or(navigation));
             }
-            if let Some(step) = touch_page {
-                self.selection = None;
-                navigation = Some(Navigation::Page(step));
+            if let Some(action) = touch_page {
+                navigation = Some(action);
+                tap = self.touch.tap;
             } else if response.clicked_by(PointerButton::Primary) && !touch_input {
                 if let Some(pointer) = response.interact_pointer_pos() {
-                    let step = if pointer.x < rect.center().x { -1 } else { 1 };
-                    self.selection = None;
-                    navigation = Some(Navigation::Page(step));
+                    navigation = Some(tap_navigation(tap_area, pointer.x, mobile));
+                    tap = Some(pointer);
                     response.request_focus();
                 }
             }
         }
-        if !blocked && (self.navigation_has_focus(ui.ctx()) || !ui.ctx().wants_keyboard_input()) {
-            copy_requested |= ui.input(|input| {
+        #[cfg(target_os = "android")]
+        {
+            let over_menu =
+                tap.is_some_and(|point| selection_menu.is_some_and(|rect| rect.contains(point)));
+            if selection_update.is_some() || over_menu || (tap.is_some() && self.clear_selection())
+            {
+                navigation = None;
+                tap = None;
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        if tap.is_some() && self.clear_selection() {
+            navigation = None;
+            tap = None;
+        }
+        if navigation.is_some_and(|action| action != Navigation::Tools) && tap.is_none() {
+            self.selection = None;
+        }
+        let copy_requested = !blocked
+            && keyboard_enabled
+            && (self.navigation_has_focus(ui.ctx()) || !ui.ctx().wants_keyboard_input())
+            && ui.input(|input| {
                 input
                     .events
                     .iter()
                     .any(|event| matches!(event, egui::Event::Copy))
             });
-        }
-        if !blocked && copy_requested {
+        if copy_requested {
             if let Some(text) = self.selected_text() {
                 ui.ctx().copy_text(text);
             }
         }
         let (bg, fg) = displayed_theme.colors();
-        let shadow_alpha = if night { 60 } else { 10 };
-        for (expand, alpha) in [
-            (7.0, shadow_alpha),
-            (4.0, shadow_alpha + 6),
-            (1.0, shadow_alpha + 12),
-        ] {
-            ui.painter()
-                .rect_filled(rect.expand(expand), 12.0, Color32::from_black_alpha(alpha));
-        }
         let mut incoming = rect;
         let painter = ui.painter_at(rect);
         if let (Some(turn), Some(progress)) = (&self.turn, progress) {
@@ -905,9 +1241,8 @@ impl Reader {
             let distance = 0.22 * rect.width() * turn.direction;
             let outgoing = rect.translate(egui::vec2(-distance * eased, 0.0));
             incoming = rect.translate(egui::vec2(distance * (1.0 - eased), 0.0));
-            painter.rect_filled(rect, 9.0, turn.theme.colors().0);
-            let old_body =
-                egui::Rect::from_min_size(outgoing.min + margin, turn.previous.size_vec2() / scale);
+            painter.rect_filled(rect, 0, turn.theme.colors().0);
+            let old_body = text_rect(outgoing, turn.previous.size_vec2() / turn.scale, margin.y);
             painter.image(
                 turn.previous.id(),
                 old_body,
@@ -918,11 +1253,11 @@ impl Reader {
                 paint_illustration(
                     &painter,
                     image,
-                    illustration_rect(*slot, old_body.min, scale),
+                    illustration_rect(*slot, old_body.min, turn.scale),
                     Color32::WHITE.gamma_multiply(1.0 - eased),
                 );
             }
-            painter.rect_filled(incoming, 9.0, bg.gamma_multiply(0.80 + 0.20 * eased));
+            painter.rect_filled(incoming, 0, bg.gamma_multiply(0.80 + 0.20 * eased));
             let edge = if turn.direction > 0.0 {
                 incoming.left()
             } else {
@@ -939,11 +1274,11 @@ impl Reader {
             );
             ui.ctx().request_repaint();
         } else {
-            painter.rect_filled(rect, 9.0, bg);
+            painter.rect_filled(rect, 0, bg);
         }
         if let Some((texture, _)) = &self.texture {
-            let actual = texture.size_vec2() / scale;
-            let visible = egui::Rect::from_min_size(incoming.left_top() + margin, actual);
+            let scale = self.render_scale;
+            let visible = text_rect(incoming, texture.size_vec2() / scale, margin.y);
             if let Some(layout) = &self.layout {
                 let painter = ui.painter_at(visible.intersect(rect));
                 let draw = |start: Loc, end: Loc, color| {
@@ -982,23 +1317,89 @@ impl Reader {
                         Color32::from_rgba_unmultiplied(247, 155, 34, 155),
                     );
                 }
-                let dragging = response.dragged_by(PointerButton::Primary)
-                    || response.drag_stopped_by(PointerButton::Primary);
-                if !blocked && self.turn.is_none() && dragging && !touch_input {
-                    if let Some(pointer) = response.interact_pointer_pos() {
-                        let to_loc = |p: egui::Pos2| {
-                            let p = (p - visible.min) * scale;
-                            layout.hit_test(self.page, p.x, p.y)
-                        };
-                        if response.drag_started_by(PointerButton::Primary) {
-                            let origin = ui
-                                .input(|input| input.pointer.press_origin())
-                                .unwrap_or(pointer);
-                            self.selection = to_loc(origin).map(|loc| (loc, loc));
+                self.selection_anchor = None;
+                #[cfg(target_os = "android")]
+                {
+                    let to_loc = |point: egui::Pos2| {
+                        let point = (point - visible.min) * scale;
+                        layout.hit_test(self.page, point.x, point.y)
+                    };
+                    if let Some((origin, end)) = selection_update {
+                        if visible.contains(origin) {
+                            if let Some((a, b)) = to_loc(origin).zip(to_loc(end)) {
+                                self.selection = Some(if a == b {
+                                    let text = self
+                                        .book
+                                        .as_ref()
+                                        .and_then(|book| book.paragraphs.get(a.para as usize));
+                                    text.map_or((a, b), |text| initial_selection(text, a))
+                                } else {
+                                    (a, b)
+                                });
+                            }
                         }
-                        if let (Some((anchor, _)), Some(caret)) = (self.selection, to_loc(pointer))
-                        {
-                            self.selection = Some((anchor, caret));
+                    }
+                    let to_rect = |rect| illustration_rect(rect, visible.min, scale);
+                    if self.turn.is_none() {
+                        if let Some(point) = tap.filter(|point| visible.contains(*point)) {
+                            if let Some(annotation) = self.annotations.iter().rev().find(|mark| {
+                                let end = Loc {
+                                    off: mark.end_off,
+                                    ..mark.loc
+                                };
+                                layout
+                                    .range_rects(self.page, (mark.loc, end))
+                                    .into_iter()
+                                    .any(|rect| to_rect(rect).expand(2.0).contains(point))
+                            }) {
+                                self.tapped_annotation = Some(annotation.clone());
+                                navigation = None;
+                            }
+                        }
+                    }
+                    if !self.selection_gesture.selecting {
+                        if let Some((a, b)) = self.selection {
+                            self.selection_anchor = layout
+                                .range_rects(self.page, (a.min(b), a.max(b)))
+                                .into_iter()
+                                .map(to_rect)
+                                .reduce(egui::Rect::union);
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    let dragging = response.dragged_by(PointerButton::Primary)
+                        || response.drag_stopped_by(PointerButton::Primary);
+                    if !blocked && self.turn.is_none() && dragging && !touch_input {
+                        if let Some(pointer) = response.interact_pointer_pos() {
+                            let to_loc = |p: egui::Pos2| {
+                                let p = (p - visible.min) * scale;
+                                layout.hit_test(self.page, p.x, p.y)
+                            };
+                            if response.drag_started_by(PointerButton::Primary) {
+                                let origin = ui
+                                    .input(|input| input.pointer.press_origin())
+                                    .unwrap_or(pointer);
+                                self.selection = to_loc(origin).map(|loc| (loc, loc));
+                            }
+                            if let (Some((anchor, _)), Some(caret)) =
+                                (self.selection, to_loc(pointer))
+                            {
+                                self.selection = Some((anchor, caret));
+                            }
+                        }
+                    }
+                    if !blocked
+                        && self.turn.is_none()
+                        && !response.dragged_by(PointerButton::Primary)
+                    {
+                        if let Some((a, b)) = self.selection {
+                            self.selection_anchor = layout
+                                .range_rects(self.page, (a.min(b), a.max(b)))
+                                .into_iter()
+                                .map(|rect| illustration_rect(rect, visible.min, scale))
+                                .reduce(egui::Rect::union);
                         }
                     }
                 }
@@ -1049,24 +1450,69 @@ impl Reader {
                 fg,
             );
         }
-        if self.page_count > 0 && rect.width() > 20.0 && rect.height() > 6.0 {
+        if tap.is_some() && navigation.is_some_and(|action| action != Navigation::Tools) {
+            self.selection = None;
+        }
+        if self.page_count > 0 {
             let fraction = (current_chapter as f32
                 + (self.page + 1) as f32 / self.page_count as f32)
                 / chapter_count as f32;
-            let track = egui::Rect::from_min_size(
-                egui::pos2(rect.min.x + 10.0, rect.max.y - 6.0),
-                egui::vec2(rect.width() - 20.0, 3.0),
-            );
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(track, 1.5, fg.gamma_multiply(0.2));
-            painter.rect_filled(
-                egui::Rect::from_min_size(
-                    track.min,
-                    egui::vec2(track.width() * fraction.clamp(0.0, 1.0), track.height()),
-                ),
-                1.5,
-                crate::theme::palette(displayed_theme == Theme::Night).accent,
-            );
+            if mobile {
+                let percent = if fraction * 100.0 < 0.1 {
+                    "<0.1%".into()
+                } else {
+                    format!("{:.1}%", fraction * 100.0)
+                };
+                let position = format!("{} / {} · {percent}", self.page + 1, self.page_count);
+                let status = fg.gamma_multiply(0.68);
+                let title = self.book.as_ref().map_or("", |book| book.title.as_str());
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.add_sized(
+                        [(ui.available_width() - 130.0).max(1.0), 26.0],
+                        egui::Label::new(egui::RichText::new(title).size(12.0).color(status))
+                            .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(12.0);
+                        ui.label(egui::RichText::new(position).size(12.0).color(status));
+                    });
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!blocked, egui::Button::new(tr("上一页", "Previous")))
+                        .clicked()
+                    {
+                        navigation = Some(Navigation::Page(-1));
+                    }
+                    ui.label(format!("{} / {}", self.page + 1, self.page_count));
+                    if ui
+                        .add_enabled(!blocked, egui::Button::new(tr("下一页", "Next")))
+                        .clicked()
+                    {
+                        navigation = Some(Navigation::Page(1));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{:.1}%", fraction * 100.0)).color(p.muted),
+                        );
+                    });
+                });
+                let (track, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 3.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(track, 1.5, p.line);
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        track.min,
+                        egui::vec2(track.width() * fraction.clamp(0.0, 1.0), track.height()),
+                    ),
+                    1.5,
+                    p.accent,
+                );
+            }
         }
         let chapter = if resizing || dialog_open {
             None
@@ -1079,7 +1525,7 @@ impl Reader {
         chapter
     }
 
-    fn submit(&mut self, ctx: &egui::Context, page: PageBox, theme: Theme) {
+    fn submit(&mut self, ctx: &egui::Context, geometry: PageGeometry, theme: Theme) {
         let Some(book) = self.book.as_ref() else {
             return;
         };
@@ -1089,12 +1535,14 @@ impl Reader {
         }
         self.next_id = self.next_id.wrapping_add(1);
         let color = theme.colors().1.to_array();
-        let command = if self.layout_dirty {
+        let reflow = self.layout_dirty;
+        let command = if reflow {
             LayoutCommand::Reflow {
                 chapter: book.chapter,
                 paragraphs: Arc::clone(&book.paragraphs),
                 illustrations: Arc::clone(&self.inline.anchors),
-                page,
+                page: geometry.page,
+                gutter: geometry.gutter,
                 position: request.position,
                 color,
             }
@@ -1106,12 +1554,22 @@ impl Reader {
         };
         match self.worker.send.try_send((self.next_id, command)) {
             Ok(()) => {
-                self.running = Some((self.next_id, request, theme));
+                let scale = if reflow {
+                    geometry.scale
+                } else {
+                    self.render_scale
+                };
+                self.running = Some((self.next_id, request, theme, scale));
                 self.pending = None;
                 self.layout_dirty = false;
             }
             Err(TrySendError::Full(_)) => ctx.request_repaint_after(Duration::from_millis(20)),
-            Err(TrySendError::Disconnected(_)) => self.pending = None,
+            Err(TrySendError::Disconnected(_)) => {
+                self.pending = None;
+                self.layout_dirty = false;
+                self.layout_worker_failed = true;
+                ctx.request_repaint();
+            }
         }
     }
 }
@@ -1120,6 +1578,13 @@ const IMAGE_UV: egui::Rect = egui::Rect {
     min: egui::Pos2::ZERO,
     max: egui::pos2(1.0, 1.0),
 };
+
+fn text_rect(canvas: egui::Rect, size: egui::Vec2, top: f32) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(canvas.center().x - size.x * 0.5, canvas.top() + top),
+        size,
+    )
+}
 
 fn illustration_rect(slot: vm_text::Rect, origin: egui::Pos2, scale: f32) -> egui::Rect {
     egui::Rect::from_min_size(
@@ -1150,9 +1615,10 @@ impl TouchGesture {
         events: &[egui::Event],
         canvas: egui::Rect,
         enabled: bool,
-    ) -> (Option<i8>, bool) {
+    ) -> (Option<Navigation>, bool) {
         let mut saw_touch = !self.active.is_empty();
         let mut page = None;
+        self.tap = None;
         if !enabled {
             self.start = None;
         }
@@ -1184,9 +1650,15 @@ impl TouchGesture {
                             let delta = *pos - start;
                             if *phase == egui::TouchPhase::End {
                                 if delta.x.abs() >= 46.0 && delta.x.abs() > 1.3 * delta.y.abs() {
-                                    page = Some(if delta.x < 0.0 { 1 } else { -1 });
+                                    page =
+                                        Some(Navigation::Page(if delta.x < 0.0 { 1 } else { -1 }));
                                 } else if delta.length() < 10.0 && canvas.contains(*pos) {
-                                    page = Some(if pos.x < canvas.center().x { -1 } else { 1 });
+                                    self.tap = Some(*pos);
+                                    page = Some(tap_navigation(
+                                        canvas,
+                                        pos.x,
+                                        cfg!(target_os = "android"),
+                                    ));
                                 }
                             }
                         }
@@ -1197,6 +1669,35 @@ impl TouchGesture {
         }
         (page, saw_touch)
     }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn initial_selection(text: &str, loc: Loc) -> (Loc, Loc) {
+    let chars: Vec<_> = text.chars().collect();
+    if chars.is_empty() {
+        return (loc, loc);
+    }
+    let at = (loc.off as usize).min(chars.len() - 1);
+    let mut start = at;
+    let mut end = at + 1;
+    if chars[at].is_ascii_alphanumeric() {
+        while start > 0 && chars[start - 1].is_ascii_alphanumeric() {
+            start -= 1;
+        }
+        while end < chars.len() && chars[end].is_ascii_alphanumeric() {
+            end += 1;
+        }
+    }
+    (
+        Loc {
+            off: start as u32,
+            ..loc
+        },
+        Loc {
+            off: end as u32,
+            ..loc
+        },
+    )
 }
 
 fn keyboard_navigation(input: &egui::InputState) -> Option<Navigation> {
@@ -1223,6 +1724,83 @@ mod tests {
     use super::*;
     use crossbeam_channel::bounded;
     use vm_core::BookFormat;
+
+    #[test]
+    fn long_press_selects_and_short_swipe_leaves_selection_inactive() {
+        let ctx = egui::Context::default();
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 500.0));
+        let mut gesture = SelectionGesture::default();
+        let begin = egui::pos2(40.0, 71.0);
+        let end = egui::pos2(210.0, 91.0);
+        let mut frame = |time, events| {
+            let mut selected = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    selected = ctx.input(|input| gesture.update(input, area, true));
+                },
+            );
+            selected
+        };
+        assert_eq!(frame(0.0, vec![button(begin, true)]), None);
+        assert_eq!(frame(0.10, vec![egui::Event::PointerMoved(end)]), None);
+        assert_eq!(frame(0.50, vec![button(end, false)]), None);
+        assert_eq!(frame(1.0, vec![button(begin, true)]), None);
+        assert_eq!(frame(1.40, vec![]), Some((begin, begin)));
+        assert_eq!(
+            frame(1.55, vec![egui::Event::PointerMoved(end)]),
+            Some((begin, end))
+        );
+        assert_eq!(
+            frame(1.6, vec![button(end, false), egui::Event::PointerGone]),
+            Some((begin, end))
+        );
+        let (start, finish) = initial_selection(
+            "雪夜 Velmira",
+            Loc {
+                off: 5,
+                ..Loc::default()
+            },
+        );
+        assert_eq!((start.off, finish.off), (3, 10));
+    }
+
+    #[test]
+    fn theme_selection_reports_one_explicit_change() {
+        let mut reader = reader();
+        reader.theme = Some(Theme::Night);
+        reader.theme_changed = true;
+        assert_eq!(reader.take_theme_change(), Some(Some("dark")));
+        assert_eq!(reader.take_theme_change(), None);
+        reader.theme = None;
+        reader.theme_changed = true;
+        assert_eq!(reader.take_theme_change(), Some(None));
+    }
+
+    #[test]
+    fn viewport_resize_waits_for_a_stable_size() {
+        let mut reader = reader();
+        reader.screen = Some(PageGeometry::new(egui::vec2(700.0, 500.0), 19.0, 1.0));
+        reader.viewport_size = Some(egui::vec2(800.0, 600.0));
+        let original = reader.screen;
+        assert!(reader.observe_viewport(egui::vec2(1000.0, 700.0), 1.0));
+        assert!(reader.observe_viewport(egui::vec2(1000.0, 700.0), 1.05));
+        assert!(reader.screen == original);
+        assert!(!reader.observe_viewport(egui::vec2(1000.0, 700.0), 1.13));
+        assert!(reader.screen == original);
+    }
+
+    #[test]
+    fn mobile_center_tap_opens_tools_without_flipping() {
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 700.0));
+        assert_eq!(tap_navigation(viewport, 180.0, true), Navigation::Tools);
+        assert_eq!(tap_navigation(viewport, 40.0, true), Navigation::Page(-1));
+        assert_eq!(tap_navigation(viewport, 320.0, true), Navigation::Page(1));
+    }
 
     fn reader() -> Reader {
         let (send, _) = bounded(2);
@@ -1267,7 +1845,7 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    step = reader.show(ui, true, false, false);
+                    step = reader.show(ui, true, false, false, true);
                 });
             },
         );
@@ -1323,7 +1901,14 @@ mod tests {
     #[test]
     fn reader_preferences_clamp_font_and_use_stable_theme_names() {
         let mut reader = reader();
+        let anchor = Loc {
+            chapter: 0,
+            para: 1,
+            off: 2,
+        };
+        reader.book.as_mut().unwrap().loc = anchor;
         reader.apply_preferences(99.0, Some("dark"));
+        assert_eq!(reader.loc(), Some(anchor));
         assert_eq!(reader.preferences(), (48.0, Some("dark")));
         assert!(reader.layout_dirty);
         reader.apply_preferences(18.266, Some("light"));
@@ -1352,7 +1937,7 @@ mod tests {
         );
         assert_eq!(
             gesture.update(&[touch(1, End, 230.0, 201.0)], canvas, true),
-            (Some(1), true)
+            (Some(Navigation::Page(1)), true)
         );
         assert_eq!(
             gesture.update(
@@ -1381,7 +1966,7 @@ mod tests {
                 canvas,
                 true
             ),
-            (Some(-1), true)
+            (Some(Navigation::Page(-1)), true)
         );
     }
 

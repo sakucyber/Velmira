@@ -6,14 +6,21 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub night: bool,
     pub contents: bool,
     pub compact: bool,
+    #[serde(default = "default_true")]
+    pub nav_expanded: bool,
     pub font_size: f32,
     pub paper: Option<String>,
+    pub app_theme: Option<String>,
 }
 
 impl Default for Preferences {
@@ -22,8 +29,10 @@ impl Default for Preferences {
             night: false,
             contents: true,
             compact: false,
+            nav_expanded: true,
             font_size: 19.0,
             paper: None,
+            app_theme: None,
         }
     }
 }
@@ -98,5 +107,30 @@ impl SavedPreferences {
             self.latest = value.clone();
             self.pending = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_preferences_default_to_an_expanded_navigation() {
+        let prefs: Preferences = serde_json::from_str(
+            r#"{"night":true,"contents":true,"compact":false,"font_size":19.0}"#,
+        )
+        .unwrap();
+        assert!(prefs.nav_expanded);
+    }
+
+    #[test]
+    fn collapsed_navigation_round_trips() {
+        let prefs = Preferences {
+            nav_expanded: false,
+            ..Preferences::default()
+        };
+        let json = serde_json::to_string(&prefs).unwrap();
+        let restored: Preferences = serde_json::from_str(&json).unwrap();
+        assert!(!restored.nav_expanded);
     }
 }

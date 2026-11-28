@@ -27,6 +27,8 @@ pub struct Comic {
     transition: Option<PageTransition>,
     scroll: f32,
     fit_width: bool,
+    #[cfg(target_os = "android")]
+    tools_requested: bool,
 }
 
 impl Comic {
@@ -58,11 +60,44 @@ impl Comic {
             transition: None,
             scroll: 0.0,
             fit_width: false,
+            #[cfg(target_os = "android")]
+            tools_requested: false,
         })
     }
 
     pub fn book_id(&self) -> Option<&str> {
         self.summary.as_ref().map(|book| book.id.as_str())
+    }
+
+    pub fn ready(&self) -> bool {
+        self.texture.is_some()
+    }
+
+    pub fn page_index(&self) -> u32 {
+        self.page
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn page_count(&self) -> u32 {
+        self.summary.as_ref().map_or(0, |book| book.chapter_count)
+    }
+
+    pub fn set_fit_width(&mut self, fit_width: bool) {
+        self.fit_width = fit_width;
+    }
+
+    pub fn request_page(&mut self, index: u32) -> Option<(String, u32)> {
+        let book = self.summary.as_ref()?;
+        if index == self.page
+            || index >= book.chapter_count
+            || self.pending.is_some()
+            || self.pending_page.is_some()
+            || self.decoding.is_some()
+        {
+            return None;
+        }
+        self.pending = Some(index);
+        Some((book.id.clone(), index))
     }
 
     pub fn open(&mut self, book: BookSummary, page: ComicPage) {
@@ -151,32 +186,61 @@ impl Comic {
         ready
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, chinese: bool) -> Option<(String, u32)> {
+    #[cfg(target_os = "android")]
+    pub fn take_tools_request(&mut self) -> bool {
+        std::mem::take(&mut self.tools_requested)
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        chinese: bool,
+        #[cfg(not(target_os = "android"))] keyboard_enabled: bool,
+        #[cfg(target_os = "android")] blocked: bool,
+        #[cfg(target_os = "android")] tap_area: Rect,
+    ) -> Option<(String, u32)> {
         let book = self.summary.as_ref()?;
         let total_pages = book.chapter_count;
         let tr = |zh: &'static str, en: &'static str| if chinese { zh } else { en };
+        #[cfg(not(target_os = "android"))]
         ui.add(egui::Label::new(egui::RichText::new(&book.title).strong().size(20.0)).truncate());
         let busy = self.pending.is_some() || self.decoding.is_some() || self.pending_page.is_some();
         let (mut previous, mut next) = (false, false);
-        ui.horizontal_wrapped(|ui| {
-            previous = ui
-                .add_enabled(
-                    !busy && self.page > 0,
-                    egui::Button::new(tr("上一页", "Previous")),
-                )
-                .clicked();
-            ui.label(format!("{} / {total_pages}", self.page + 1));
-            next = ui
-                .add_enabled(
-                    !busy && self.page + 1 < total_pages,
-                    egui::Button::new(tr("下一页", "Next")),
-                )
-                .clicked();
-            ui.separator();
-            ui.selectable_value(&mut self.fit_width, false, tr("适页", "Fit page"));
-            ui.selectable_value(&mut self.fit_width, true, tr("适宽", "Fit width"));
-        });
-        if !busy && !ui.ctx().wants_keyboard_input() {
+        #[cfg(not(target_os = "android"))]
+        {
+            let palette = crate::theme::palette(ui.visuals().dark_mode);
+            let tokens = crate::theme::Tokens::desktop();
+            crate::ui::card(ui, palette, tokens, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    previous = ui
+                        .add_enabled(
+                            !busy && self.page > 0,
+                            egui::Button::new(tr("上一页", "Previous")),
+                        )
+                        .clicked();
+                    ui.label(format!("{} / {total_pages}", self.page + 1));
+                    next = ui
+                        .add_enabled(
+                            !busy && self.page + 1 < total_pages,
+                            egui::Button::new(tr("下一页", "Next")),
+                        )
+                        .clicked();
+                    ui.separator();
+                    ui.selectable_value(&mut self.fit_width, false, tr("适页", "Fit page"));
+                    ui.selectable_value(&mut self.fit_width, true, tr("适宽", "Fit width"));
+                });
+            });
+        }
+        #[cfg(not(target_os = "android"))]
+        let blocked = false;
+        #[cfg(target_os = "android")]
+        let keyboard_enabled = true;
+        if keyboard_enabled
+            && ui.is_enabled()
+            && !blocked
+            && !busy
+            && !ui.ctx().wants_keyboard_input()
+        {
             (previous, next) = ui.input(|state| {
                 (
                     previous
@@ -189,11 +253,41 @@ impl Comic {
             });
         }
         if self.texture.is_some() {
+            #[cfg(not(target_os = "android"))]
             let (left, right) = self.show_page(
                 ui,
                 !busy && self.page > 0,
                 !busy && self.page + 1 < total_pages,
             );
+            #[cfg(target_os = "android")]
+            let (left, right) = {
+                let area = Vec2::new(
+                    ui.available_width(),
+                    (ui.available_height() - 34.0).max(0.0),
+                );
+                let (page, _) = ui.allocate_exact_size(area, egui::Sense::hover());
+                let mut page_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("comic-canvas")
+                        .max_rect(page),
+                );
+                page_ui.set_clip_rect(page);
+                let actions = self.show_page(
+                    &mut page_ui,
+                    !blocked && !busy && self.page > 0,
+                    !blocked && !busy && self.page + 1 < total_pages,
+                    (!blocked).then_some(tap_area),
+                );
+                ui.centered_and_justified(|ui| {
+                    let p = crate::theme::palette(ui.visuals().dark_mode);
+                    ui.label(
+                        egui::RichText::new(format!("{} / {total_pages}", self.page + 1))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                });
+                actions
+            };
             previous |= left;
             next |= right;
         } else if busy {
@@ -212,7 +306,13 @@ impl Comic {
         Some((self.summary.as_ref()?.id.clone(), target))
     }
 
-    fn show_page(&mut self, ui: &mut egui::Ui, previous: bool, next: bool) -> (bool, bool) {
+    fn show_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        previous: bool,
+        next: bool,
+        #[cfg(target_os = "android")] tap_area: Option<Rect>,
+    ) -> (bool, bool) {
         let Some(image) = &self.texture else {
             return (false, false);
         };
@@ -264,17 +364,29 @@ impl Comic {
                             egui::pos2(rect.right() - edge, rect.top()),
                             rect.max,
                         );
+                        #[cfg(target_os = "android")]
+                        let touch_clip = tap_area.unwrap_or(Rect::NOTHING);
+                        #[cfg(not(target_os = "android"))]
+                        let touch_clip = ui.clip_rect();
                         let click = |enabled, rect: Rect, id| {
                             enabled
+                                && rect.intersects(touch_clip)
                                 && ui
                                     .interact(
-                                        rect.intersect(ui.clip_rect()),
+                                        rect.intersect(ui.clip_rect()).intersect(touch_clip),
                                         ui.id().with(id),
                                         egui::Sense::click(),
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                         };
+                        #[cfg(target_os = "android")]
+                        {
+                            let center =
+                                Rect::from_x_y_ranges(left.right()..=right.left(), rect.y_range());
+                            self.tools_requested |=
+                                click(tap_area.is_some(), center, "comic-tools");
+                        }
                         (
                             click(previous, left, "comic-prev"),
                             click(next, right, "comic-next"),
