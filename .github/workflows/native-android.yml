@@ -43,7 +43,8 @@ jobs:
           ./scripts/build-native-android.ps1 -Sdk $env:ANDROID_HOME `
             -Ndk (Join-Path $env:ANDROID_HOME "ndk/$env:ANDROID_NDK_VERSION") `
             -BuildToolsVersion $env:ANDROID_BUILD_TOOLS_VERSION `
-            -TargetApi $env:ANDROID_TARGET_API
+            -TargetApi $env:ANDROID_TARGET_API `
+            -VersionCode 1007
       - name: Record APK checksums
         shell: bash
         run: |

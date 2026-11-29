@@ -164,3 +164,86 @@ fn rounded(value: f64) -> f64 {
         rounded
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_legacy_windows_features_scores_and_selection() {
+        let sample = [
+            vec![
+                "忽然，窗外飘进一阵雾。".into(),
+                "“快跑！”她踢开门，抓起书包。".repeat(45),
+                "所以我换句话说：因为这就是我设想的理由。".repeat(39),
+                "夜幕降临。他拔刀，撞开教室的门。".repeat(50),
+                "字".into(),
+            ],
+            vec![
+                "月🌕色如水".into(),
+                "这是第二章。".repeat(150),
+                "这是第二章。".repeat(150),
+            ],
+            vec!["甲".repeat(899), "乙".into(), "丙".repeat(400)],
+        ];
+        let mut segments: Vec<_> = sample
+            .iter()
+            .enumerate()
+            .flat_map(|(i, paragraphs)| segment_chapter(i as u32, paragraphs))
+            .collect();
+        rank_segments(&mut segments, 1);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|s| (
+                    s.chapter,
+                    s.start_para,
+                    s.end_para,
+                    s.chars,
+                    s.raw,
+                    s.score,
+                    s.selected
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (0, 0, 2, 1466, 1.337, 0.688, false),
+                (0, 2, 3, 1580, 1.635, 0.812, false),
+                (0, 3, 4, 801, 3.187, 0.938, true),
+                (1, 0, 1, 905, 0.5, 0.562, true),
+                (1, 1, 2, 1800, 0.051, 0.062, false),
+                (1, 2, 2, 900, 0.5, 0.562, false),
+                (2, 0, 1, 900, 0.5, 0.562, true),
+                (2, 1, 2, 401, 0.247, 0.188, false),
+            ]
+        );
+        assert_eq!(
+            segments[0].features,
+            SegmentFeatures {
+                dialogue: 0.4,
+                action: 1.0,
+                visual: 1.0,
+                scene: 0.341,
+                rhythm: 0.0,
+                length_fit: 0.403,
+                monologue: 1.0
+            }
+        );
+        rank_segments(&mut segments, 0);
+        assert!(segments.iter().all(|s| !s.selected));
+    }
+
+    #[test]
+    fn filters_blank_paragraphs_without_shifting_reader_locations() {
+        let mut segments = segment_chapter(7, &[" ".into(), "“🌕".into(), "".into(), "夜”".into()]);
+        rank_segments(&mut segments, 1);
+        assert_eq!(segments.len(), 1);
+        let segment = &segments[0];
+        assert_eq!(
+            (segment.start_para, segment.end_para, segment.chars),
+            (1, 3, 4)
+        );
+        assert_eq!(segment.features.dialogue, 1.0);
+        assert_eq!(segment.score, 0.5);
+        assert!(segment.selected);
+    }
+}

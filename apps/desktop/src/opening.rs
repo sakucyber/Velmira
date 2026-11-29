@@ -34,6 +34,7 @@ impl Opening {
         let progress = ((now - *open.start.get_or_insert(now)) / DURATION) as f32;
         if progress >= 1.0 {
             *opening = None;
+            ctx.request_repaint();
             return None;
         }
         ctx.request_repaint();
@@ -129,7 +130,7 @@ impl Reveal {
     pub fn paint(self, ui: &mut Ui, fill: Color32, draw: impl FnOnce(&mut Ui)) {
         let layer = LayerId::background();
         let ctx = ui.ctx().clone();
-        let painter = ctx.layer_painter(layer);
+        let painter = ctx.layer_painter(layer).with_clip_rect(self.screen);
         let face = curve(self.progress, 0.0, 0.24);
         let fade = 1.0 - curve(self.progress, 0.55, 1.0);
         let radius = (14.0 * (1.0 - self.eased)).round() as u8;
@@ -176,4 +177,67 @@ impl Reveal {
 fn curve(value: f32, start: f32, end: f32) -> f32 {
     let t = ((value - start) / (end - start)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reveal_starts_at_cover_only_after_page_is_ready() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+        let cover = Rect::from_min_size(egui::pos2(120.0, 230.0), egui::vec2(125.0, 162.0));
+        let mut opening = Some(Opening::new("book".into(), Some(cover)));
+        opening.as_mut().unwrap().loaded = true;
+        let mut frame = |time, ready| {
+            let mut frame = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    frame = Opening::frame(&mut opening, ctx, ready, screen);
+                },
+            );
+            frame
+        };
+        assert!(frame(1.0, false).is_none());
+        assert!(frame(1.9, false).is_none());
+        assert_eq!(frame(2.0, true).unwrap().rect, cover);
+        let middle = frame(2.12, true).unwrap().rect;
+        assert!(screen.contains_rect(middle) && middle.contains_rect(cover));
+        assert!(middle.width() > cover.width());
+        assert!(frame(2.35, true).is_none());
+        assert!(opening.is_none());
+    }
+
+    #[test]
+    fn returning_shrinks_toward_the_matching_cover() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 800.0));
+        let cover = Rect::from_min_size(egui::pos2(40.0, 100.0), egui::vec2(95.0, 140.0));
+        let mut returning = Returning::new("book".into());
+        returning.cover("book", cover);
+        returning.cover("another", cover.translate(egui::vec2(200.0, 0.0)));
+        let mut frame = |time| {
+            let mut reveal = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| reveal = returning.frame(ctx, screen),
+            );
+            reveal
+        };
+        assert_eq!(frame(1.0).unwrap().rect, screen);
+        let last = frame(1.28).unwrap().rect;
+        assert!(last.contains_rect(cover));
+        assert!(last.center().distance(cover.center()) < 2.0);
+        assert!(frame(1.30).is_none());
+    }
 }

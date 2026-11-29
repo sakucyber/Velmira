@@ -216,3 +216,155 @@ pub fn list_row(
     }
     ui.push_id(id, |ui| ui.add(button)).inner
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_actions_fit_above_text_near_the_bottom_edge() {
+        let safe = Rect::from_min_size(egui::pos2(0.0, 25.0), egui::vec2(360.0, 740.0));
+        let selected = Rect::from_min_size(egui::pos2(5.0, 710.0), egui::vec2(50.0, 25.0));
+        let menu = selection_menu_rect(safe, selected).unwrap();
+        assert!(safe.contains_rect(menu));
+        assert!(menu.bottom() < selected.top());
+    }
+
+    #[test]
+    fn mobile_sheet_has_room_for_multiple_rows_inside_system_insets() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 800.0));
+        let safe = content_rect(screen, [0, 114, 0, 72], 3.0);
+        assert_eq!(safe.min.y, 38.0);
+        assert_eq!(safe.max.y, 776.0);
+        let taps = tap_rect(safe, true);
+        assert_eq!(taps.top(), safe.top() + TOP_BAR_HEIGHT);
+        assert_eq!(taps.bottom(), safe.bottom() - BOTTOM_BAR_HEIGHT);
+        assert_eq!(
+            sheet_rect(safe, 0.0, Detent::Full.height(safe)).top(),
+            safe.bottom()
+        );
+        assert!(safe.contains_rect(sheet_rect(safe, 1.0, Detent::Full.height(safe))));
+        assert_eq!(sheet_rect(safe, 1.0, 420.0).height(), 420.0);
+        assert!(Detent::Peek.height(safe) < Detent::Half.height(safe));
+        assert!(Detent::Half.height(safe) < Detent::Full.height(safe));
+
+        let ctx = egui::Context::default();
+        let mut viewport = Rect::NOTHING;
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    sheet(
+                        ctx,
+                        safe,
+                        1.0,
+                        true,
+                        egui::Visuals::dark(),
+                        crate::theme::Tokens::android(1.0),
+                        Detent::Full,
+                        |ui| {
+                            assert!(ui.visuals().dark_mode);
+                            ui.add_sized(
+                                [ui.available_width(), 48.0],
+                                egui::Label::new("Contents"),
+                            );
+                            ui.separator();
+                            let scroller = egui::ScrollArea::vertical()
+                                .max_height(ui.available_height())
+                                .auto_shrink([false, false]);
+                            let scroll = scroller.show_rows(ui, 48.0, 5000, |ui, rows| {
+                                for row in rows {
+                                    list_row(
+                                        ui,
+                                        row,
+                                        "Chapter",
+                                        Color32::BLACK,
+                                        Color32::TRANSPARENT,
+                                    );
+                                }
+                            });
+                            viewport = scroll.inner_rect;
+                            false
+                        },
+                    );
+                },
+            );
+        }
+        assert!(
+            safe.contains_rect(viewport),
+            "{viewport:?} outside {safe:?}"
+        );
+        assert!(viewport.height() >= 7.0 * 48.0, "{viewport:?}");
+    }
+
+    #[test]
+    fn landscape_sheet_and_toolbar_respect_side_navigation_and_cutout() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(840.0, 330.0));
+        let safe = content_rect(screen, [75, 0, 126, 0], 3.0);
+        assert_eq!(safe.left(), 25.0);
+        assert_eq!(safe.right(), 798.0);
+        let sheet = sheet_rect(safe, 1.0, Detent::Full.height(safe));
+        assert!(safe.contains_rect(sheet));
+        assert_eq!(sheet.width(), 600.0);
+    }
+
+    #[test]
+    fn tapping_a_scrollable_sheet_row_activates_the_row() {
+        let ctx = egui::Context::default();
+        let bounds = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 800.0));
+        let mut row = Rect::NOTHING;
+        let mut clicked = false;
+        let mut draw = |events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    sheet(
+                        ctx,
+                        bounds,
+                        1.0,
+                        true,
+                        egui::Visuals::light(),
+                        crate::theme::Tokens::android(1.0),
+                        Detent::Full,
+                        |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                let response = list_row(
+                                    ui,
+                                    "model-pool",
+                                    "Models",
+                                    Color32::BLACK,
+                                    Color32::LIGHT_GRAY,
+                                );
+                                row = response.rect;
+                                clicked |= response.clicked();
+                            });
+                            false
+                        },
+                    );
+                },
+            );
+            row.center()
+        };
+        draw(vec![]);
+        let pos = draw(vec![]);
+        for pressed in [true, false] {
+            draw(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(clicked);
+    }
+}

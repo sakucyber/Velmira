@@ -4,7 +4,29 @@ use std::{path::PathBuf, sync::Arc, thread, time::Instant};
 use vm_core::{ImportedText, Loc};
 use vm_text::{IllustrationAnchor, PageBox, PageLayout, Paginator, RasterPage};
 
+#[cfg(target_os = "android")]
 pub const CJK_FONT: &[u8] = include_bytes!("../assets/VelmiraCJK-Regular.ttf");
+
+#[cfg(not(target_os = "android"))]
+pub fn cjk_font() -> &'static [u8] {
+    use std::{io::Read, sync::OnceLock};
+
+    static FONT: OnceLock<Vec<u8>> = OnceLock::new();
+    const COMPRESSED: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/VelmiraCJK-Regular.ttf.zlib"));
+    FONT.get_or_init(|| {
+        let mut font = Vec::new();
+        flate2::read::ZlibDecoder::new(COMPRESSED)
+            .read_to_end(&mut font)
+            .expect("the embedded font must match the build-time compression format");
+        font
+    })
+}
+
+#[cfg(target_os = "android")]
+fn cjk_font() -> &'static [u8] {
+    CJK_FONT
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Flip {
@@ -69,7 +91,7 @@ impl LayoutWorker {
                         if let Some(font) = custom_font() {
                             Paginator::new_with_font_data(Some(font))
                         } else {
-                            Paginator::from_font_data(CJK_FONT.to_vec())
+                            Paginator::from_static_font_data(cjk_font())
                         }
                     });
                     let result = (|| {
@@ -131,6 +153,17 @@ impl LayoutWorker {
                 }
             })?;
         Ok(Self { send, receive })
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod font_tests {
+    #[test]
+    fn embedded_font_preserves_every_glyph() {
+        assert!(
+            super::cjk_font() == include_bytes!("../assets/VelmiraCJK-Regular.ttf"),
+            "embedded font must decompress byte-for-byte to the original"
+        );
     }
 }
 

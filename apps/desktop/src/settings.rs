@@ -7,9 +7,6 @@ use eframe::egui::{self, RichText};
 #[derive(Clone, Debug)]
 struct Device {
     name: String,
-    status: &'static str,
-    time: &'static str,
-    glyph: &'static str,
     id: Option<String>,
 }
 
@@ -25,41 +22,31 @@ pub struct SettingsState {
     pub paper: Option<String>,
     pub page_style: reading_preferences::PageStyle,
     pub fit_width: bool,
+    pub nav_expanded: bool,
+    pub compact_shelf: bool,
+    pub reader_sidebar_open: bool,
     devices: Vec<Device>,
     invite: Option<PairingCode>,
 }
 
 impl SettingsState {
-    pub fn new(font_size: f32, paper: Option<&str>) -> Self {
+    pub fn new(
+        font_size: f32,
+        paper: Option<&str>,
+        nav_expanded: bool,
+        compact_shelf: bool,
+        reader_sidebar_open: bool,
+    ) -> Self {
         Self {
             font_size,
             paper: paper.map(str::to_owned),
             page_style: reading_preferences::PageStyle::Page,
             fit_width: false,
+            nav_expanded,
+            compact_shelf,
+            reader_sidebar_open,
             invite: None,
-            devices: vec![
-                Device {
-                    name: "此电脑 · Windows".into(),
-                    status: "已同步",
-                    time: "2 分钟前",
-                    glyph: "电",
-                    id: None,
-                },
-                Device {
-                    name: "手机 · Android".into(),
-                    status: "未连接",
-                    time: "等待配对",
-                    glyph: "机",
-                    id: None,
-                },
-                Device {
-                    name: "平板 · Android".into(),
-                    status: "未连接",
-                    time: "等待配对",
-                    glyph: "板",
-                    id: None,
-                },
-            ],
+            devices: vec![local_device()],
         }
     }
 
@@ -77,45 +64,26 @@ impl SettingsState {
         Ok(())
     }
 
+    pub fn clear_invitation(&mut self) {
+        self.invite = None;
+    }
+
     pub fn refresh_devices(&mut self, data_dir: &Path) {
-        let paired = crate::pairing_cli::devices(data_dir).unwrap_or_default();
-        let mut devices = vec![Device {
-            name: "此电脑 · Windows".into(),
-            status: "已同步",
-            time: "2 分钟前",
-            glyph: "电",
-            id: None,
-        }];
-        for (index, id) in paired.into_iter().take(2).enumerate() {
-            devices.push(Device {
-                name: if index == 0 {
-                    "手机 · Android"
-                } else {
-                    "平板 · Android"
-                }
-                .into(),
-                status: "已配对",
-                time: "刚刚",
-                glyph: if index == 0 { "机" } else { "板" },
-                id: Some(id),
-            });
+        if let Ok(paired) = crate::pairing_cli::devices(data_dir) {
+            self.devices = std::iter::once(local_device())
+                .chain(paired.into_iter().map(|id| Device {
+                    name: format!("已配对设备 · {}", id.chars().take(8).collect::<String>()),
+                    id: Some(id),
+                }))
+                .collect();
         }
-        while devices.len() < 3 {
-            let index = devices.len() - 1;
-            devices.push(Device {
-                name: if index == 1 {
-                    "手机 · Android"
-                } else {
-                    "平板 · Android"
-                }
-                .into(),
-                status: "未连接",
-                time: "等待配对",
-                glyph: if index == 1 { "机" } else { "板" },
-                id: None,
-            });
-        }
-        self.devices = devices;
+    }
+}
+
+fn local_device() -> Device {
+    Device {
+        name: "此设备".into(),
+        id: None,
     }
 }
 
@@ -124,41 +92,36 @@ pub enum Action {
     Revoke(String),
 }
 
-fn device_row(
-    ui: &mut egui::Ui,
-    palette: theme::Palette,
-    tokens: theme::Tokens,
-    device: &Device,
-) -> Option<String> {
+fn device_row(ui: &mut egui::Ui, palette: theme::Palette, device: &Device) -> Option<String> {
     let mut revoke = None;
-    ui::card(ui, palette, tokens, |ui| {
-        ui.horizontal(|ui| {
-            let (icon, _) = ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::hover());
-            ui.painter().rect_filled(icon, 10, palette.surface2);
-            ui.painter().text(
-                icon.center(),
-                egui::Align2::CENTER_CENTER,
-                device.glyph,
-                egui::FontId::proportional(17.0),
-                palette.muted,
-            );
-            ui.vertical(|ui| {
-                ui.label(RichText::new(&device.name).strong().color(palette.ink));
-                ui.label(RichText::new(device.time).size(11.0).color(palette.muted));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(device.id.is_some(), egui::Button::new("撤销"))
-                    .clicked()
-                {
-                    revoke = device.id.clone();
+    ui.horizontal(|ui| {
+        let (icon, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(icon, 8, palette.surface2);
+        let center = icon.center();
+        let stroke = egui::Stroke::new(1.5_f32, palette.muted);
+        painter.rect_stroke(
+            egui::Rect::from_center_size(center - egui::vec2(0.0, 2.0), egui::vec2(16.0, 11.0)),
+            2,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        painter.line_segment(
+            [
+                center + egui::vec2(-5.0, 6.0),
+                center + egui::vec2(5.0, 6.0),
+            ],
+            stroke,
+        );
+        ui.label(RichText::new(&device.name).strong().color(palette.ink));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(id) = &device.id {
+                if ui.button("解除配对").clicked() {
+                    revoke = Some(id.clone());
                 }
-                if device.status == "已同步" {
-                    ui::status_chip(ui, palette, device.status, true);
-                } else {
-                    ui::neutral_chip(ui, palette, device.status);
-                }
-            });
+            } else {
+                ui::neutral_chip(ui, palette, "本机");
+            }
         });
     });
     revoke
@@ -172,97 +135,221 @@ pub fn show(ui: &mut egui::Ui, state: &mut SettingsState, night: bool) -> Option
         .as_ref()
         .is_some_and(|invite| invite.expires <= Instant::now())
     {
-        state.invite = None;
+        state.clear_invitation();
     }
-    let mut action = None;
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        ui::section_header(
-            ui,
-            palette,
-            "离线与同步",
-            Some("同网设备自动发现，断网照常阅读"),
-        );
-        let mut revoke = None;
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                for device in &state.devices {
-                    if let Some(name) = device_row(ui, palette, tokens, device) {
-                        revoke = Some(name);
-                    }
-                    ui.add_space(tokens.space_sm);
-                }
-            });
+    egui::ScrollArea::vertical()
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width().min(820.0));
+            ui.add_space(tokens.space_sm);
+            ui::section_header(ui, palette, "界面与导航", None);
             ui::card(ui, palette, tokens, |ui| {
-                ui.set_width(250.0);
-                ui.vertical_centered(|ui| {
-                    let (qr, _) =
-                        ui.allocate_exact_size(egui::vec2(156.0, 156.0), egui::Sense::hover());
-                    ui.painter().rect_filled(qr, 10, palette.accent_weak);
-                    ui.painter().rect_stroke(
-                        qr,
-                        10,
-                        egui::Stroke::new(1.0_f32, palette.line),
-                        egui::StrokeKind::Inside,
-                    );
-                    if let Some(code) = state.invite.as_ref() {
-                        let quiet = 4usize;
-                        let total = code.width + quiet * 2;
-                        let scale = qr.width() / total as f32;
-                        let origin = qr.min + egui::vec2(scale, scale) * quiet as f32;
-                        for y in 0..code.width {
-                            for x in 0..code.width {
-                                if code.modules[y * code.width + x] {
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_size(
-                                            origin + egui::vec2(x as f32, y as f32) * scale,
-                                            egui::vec2(scale, scale),
-                                        ),
-                                        0,
-                                        palette.ink,
-                                    );
-                                }
-                            }
-                        }
-                        let remaining = code
-                            .expires
-                            .saturating_duration_since(Instant::now())
-                            .as_secs();
-                        ui.small(format!("剩余 {remaining} 秒"));
-                        ui.ctx().request_repaint_after(Duration::from_secs(1));
-                    } else {
-                        ui.painter().text(
-                            qr.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "生成一次性配对二维码",
-                            egui::FontId::proportional(12.0),
-                            palette.muted,
-                        );
-                    }
-                    ui.label(
-                        RichText::new("连接新设备")
-                            .size(17.0)
-                            .strong()
-                            .color(palette.accent),
-                    );
-                    ui.label(
-                        RichText::new("二维码 5 分钟内有效，仅可使用一次")
-                            .size(10.0)
-                            .color(palette.muted),
-                    );
-                    if ui::primary_button(ui, palette, tokens, "生成配对二维码").clicked() {
-                        action = Some(Action::Pair);
-                    }
-                });
+                ui.set_min_width(ui.available_width());
+                ui.checkbox(&mut state.nav_expanded, "启动时展开侧边栏");
+                ui.checkbox(&mut state.compact_shelf, "使用紧凑书架");
+                ui.checkbox(&mut state.reader_sidebar_open, "阅读时默认显示目录");
             });
-        });
-        if let Some(name) = revoke {
-            action = Some(Action::Revoke(name));
+
+            ui.add_space(tokens.space_lg);
+            ui::section_header(ui, palette, "离线与同步", None);
+            let action = if ui.available_width() >= 660.0 {
+                ui.columns(2, |columns| {
+                    let revoke = device_list(&mut columns[0], palette, tokens, &state.devices);
+                    let pair =
+                        pairing_card(&mut columns[1], palette, tokens, state.invite.as_ref());
+                    revoke.or(pair)
+                })
+            } else {
+                let revoke = device_list(ui, palette, tokens, &state.devices);
+                ui.add_space(tokens.space_sm);
+                let pair = pairing_card(ui, palette, tokens, state.invite.as_ref());
+                revoke.or(pair)
+            };
+
+            ui.add_space(tokens.space_lg);
+            ui::section_header(ui, palette, "隐私与数据", None);
+            ui::card(ui, palette, tokens, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label("书籍、阅读记录、模型配置和配对信息默认保存在本机。");
+                ui.label("使用 AI 功能时，相关内容会发送给所选模型服务。");
+            });
+            ui.add_space(tokens.space_sm);
+            action
+        })
+        .inner
+}
+
+fn device_list(
+    ui: &mut egui::Ui,
+    palette: theme::Palette,
+    tokens: theme::Tokens,
+    devices: &[Device],
+) -> Option<Action> {
+    ui::card(ui, palette, tokens, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(RichText::new("设备").strong());
+        let mut action = None;
+        for (index, device) in devices.iter().enumerate() {
+            if index > 0 {
+                ui.separator();
+            }
+            if let Some(id) = device_row(ui, palette, device) {
+                action = Some(Action::Revoke(id));
+            }
         }
+        if devices.len() <= 1 {
+            ui.separator();
+            ui.label(
+                RichText::new("暂无其他已配对设备")
+                    .size(13.0)
+                    .color(palette.muted),
+            );
+        }
+        action
+    })
+    .inner
+}
+
+fn pairing_card(
+    ui: &mut egui::Ui,
+    palette: theme::Palette,
+    tokens: theme::Tokens,
+    invitation: Option<&PairingCode>,
+) -> Option<Action> {
+    ui::card(ui, palette, tokens, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(RichText::new("连接新设备").strong());
         ui.label(
-            RichText::new("局域网自动发现已开启 · 重连后自动补齐")
-                .size(11.0)
+            RichText::new("在同一局域网内使用 Velmira 扫码。配对码在 5 分钟内有效。")
+                .size(13.0)
                 .color(palette.muted),
         );
-    });
-    action
+        if let Some(code) = invitation {
+            ui.vertical_centered(|ui| {
+                draw_qr(ui, code);
+                let remaining = code
+                    .expires
+                    .saturating_duration_since(Instant::now())
+                    .as_secs();
+                ui.label(
+                    RichText::new(format!("剩余 {}:{:02}", remaining / 60, remaining % 60))
+                        .size(13.0)
+                        .color(palette.muted),
+                );
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            });
+            None
+        } else {
+            ui::primary_button(ui, palette, tokens, "生成配对二维码")
+                .clicked()
+                .then_some(Action::Pair)
+        }
+    })
+    .inner
+}
+
+fn draw_qr(ui: &mut egui::Ui, code: &PairingCode) {
+    const QUIET: usize = 4;
+    let pixels_per_point = ui.ctx().pixels_per_point();
+    let modules_per_side = code.width + 2 * QUIET;
+    let max_size = ui.available_width().min(184.0);
+    let module_size =
+        (max_size * pixels_per_point / modules_per_side as f32).floor() / pixels_per_point;
+    let size = module_size * modules_per_side as f32;
+    let (qr, _) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+    let min = egui::pos2(
+        (qr.min.x * pixels_per_point).round() / pixels_per_point,
+        (qr.min.y * pixels_per_point).round() / pixels_per_point,
+    );
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(min, qr.size()),
+        0,
+        egui::Color32::WHITE,
+    );
+    let origin = min + egui::Vec2::splat(module_size * QUIET as f32);
+    for (index, dark) in code.modules.iter().enumerate() {
+        if *dark {
+            let position = origin
+                + egui::vec2((index % code.width) as f32, (index / code.width) as f32)
+                    * module_size;
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(position, egui::Vec2::splat(module_size)),
+                0,
+                egui::Color32::BLACK,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_payload_produces_a_real_qr_matrix() {
+        let mut state = SettingsState::new(19.0, Some("paper"), true, false, true);
+        state
+            .set_invitation(
+                "velmira-pair:v1:192.168.1.20:7878:123456",
+                Instant::now() + Duration::from_secs(300),
+            )
+            .unwrap();
+        let code = state.invite.as_ref().unwrap();
+        assert!(code.width >= 21);
+        assert_eq!(code.modules.len(), code.width * code.width);
+        assert!(code.modules.iter().any(|dark| *dark));
+        state.clear_invitation();
+        assert!(state.invite.is_none());
+    }
+
+    #[test]
+    fn settings_fit_wide_and_narrow_windows_with_an_active_invite() {
+        for (width, night) in [(460.0, true), (1060.0, false)] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx, night);
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "settings-cjk".to_owned(),
+                egui::FontData::from_static(include_bytes!("../assets/VelmiraCJK-Regular.ttf"))
+                    .into(),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push("settings-cjk".into());
+            ctx.set_fonts(fonts);
+            let mut state = SettingsState::new(19.0, None, true, false, true);
+            state.devices.push(Device {
+                name: "已配对设备 · 01234567".into(),
+                id: Some("0123456789abcdef0123456789abcdef".into()),
+            });
+            state
+                .set_invitation(
+                    "velmira-pair:v1:192.168.1.20:7878:123456",
+                    Instant::now() + Duration::from_secs(300),
+                )
+                .unwrap();
+            let screen_rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1000.0));
+            for _ in 0..2 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let right = ui.max_rect().right();
+                            assert!(show(ui, &mut state, night).is_none());
+                            let occupied = ui.min_rect().right();
+                            assert!(
+                                occupied <= right + 1.0,
+                                "width {width}: content ends at {occupied}, parent ends at {right}"
+                            );
+                        });
+                    },
+                );
+            }
+        }
+    }
 }

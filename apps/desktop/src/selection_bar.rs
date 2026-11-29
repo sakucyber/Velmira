@@ -126,3 +126,56 @@ pub fn show(ctx: &egui::Context, anchor: Rect, chinese: bool) -> Option<Action> 
         .show(ctx, |ui| show_toolbar(ui, chinese))
         .inner
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_bar_flips_above_text_at_the_bottom_and_stays_inside_window() {
+        let screen = Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(540.0, 430.0));
+        let anchor = Rect::from_min_size(egui::pos2(480.0, 398.0), egui::vec2(52.0, 19.0));
+        let menu = bounds(screen, anchor, 316.0);
+        assert!(screen.contains_rect(menu));
+        assert!(menu.bottom() < anchor.top());
+    }
+
+    #[test]
+    fn highlight_stays_clickable_from_press_through_release() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+        let anchor = Rect::from_min_size(egui::pos2(110.0, 120.0), egui::vec2(220.0, 60.0));
+        let frame = |events| {
+            let mut action = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| action = show(ctx, anchor, true),
+            );
+            action
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let pos = bounds(screen.shrink(8.0), anchor, 316.0).min + egui::vec2(19.0, 18.0);
+        for pressed in [true, false] {
+            let action = frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            if !pressed {
+                assert!(matches!(
+                    action,
+                    Some(Action::Highlight(AnnotationColor::Yellow))
+                ));
+            }
+        }
+    }
+}

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -12,7 +13,7 @@ use eframe::egui::{self, RichText};
 use serde::{Deserialize, Serialize};
 use vm_ai::{
     manga::Layout,
-    pool::Config,
+    pool::{Capability, Config, PoolStatus, Strategy as PoolStrategy, TaskBinding},
     reading::{self, Action, Language, Source, MAX_QUERY_CHARS, MAX_SOURCE_CHARS},
     route::Strategy,
     service::{legacy_config, ComicService, SessionKeys},
@@ -55,6 +56,26 @@ enum ExtensionResult {
     Comic(tempfile::TempPath),
 }
 
+const TASKS: [(&str, &str, Capability); 5] = [
+    ("reply", "阅读解释", Capability::Chat),
+    ("summary", "阅读总结", Capability::Chat),
+    ("translate", "选区翻译", Capability::Chat),
+    ("planner", "漫画分镜", Capability::Chat),
+    ("manga_image", "漫画画面", Capability::ImageGeneration),
+];
+const ROUTE_STRATEGIES: [(PoolStrategy, &str); 4] = [
+    (PoolStrategy::Ordered, "按优先级"),
+    (PoolStrategy::RoundRobin, "轮询"),
+    (PoolStrategy::LeastUsage, "最少使用"),
+    (PoolStrategy::Random, "随机"),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum ModelTab {
+    Providers,
+    Tasks,
+}
+
 type Reply = Result<(String, String), String>;
 type Task = (String, Reply);
 
@@ -74,6 +95,7 @@ pub struct Models {
     profile: Option<Config>,
     pool_keys: SessionKeys,
     pool: SharedPool,
+    model_tab: ModelTab,
     keys: Vec<Zeroizing<String>>,
     selected: usize,
     editing: Option<(usize, Field)>,
@@ -106,6 +128,11 @@ impl Models {
                 serde_json::from_slice(&bytes).ok()
             })
             .unwrap_or_default();
+        let model_tab = if profile.is_some() {
+            ModelTab::Tasks
+        } else {
+            ModelTab::Providers
+        };
         Self {
             path,
             extras_path,
@@ -122,6 +149,7 @@ impl Models {
             profile,
             pool_keys: SessionKeys::new(),
             pool: SharedPool::default(),
+            model_tab,
             keys,
             selected: 0,
             editing: None,
@@ -173,8 +201,22 @@ impl Models {
                         value.truncate(value.trim_end().len());
                         let first = value.len() - value.trim_start().len();
                         value.drain(..first);
+                        if matches!(
+                            field,
+                            Field::Endpoint | Field::Model | Field::Image | Field::Key
+                        ) {
+                            self.settings_status.clear();
+                        }
                         match field {
-                            Field::Endpoint => self.settings.connections[index].endpoint = value,
+                            Field::Endpoint => {
+                                let connection = &mut self.settings.connections[index];
+                                if connection.endpoint != value && !self.keys[index].is_empty() {
+                                    self.keys[index] = Zeroizing::default();
+                                    self.settings_status =
+                                        "服务地址已更改，请重新填写密钥。".into();
+                                }
+                                connection.endpoint = value;
+                            }
                             Field::Model => self.settings.connections[index].text_model = value,
                             Field::Image => self.settings.connections[index].image_model = value,
                             Field::Key => self.keys[index] = Zeroizing::new(value),
@@ -204,21 +246,18 @@ impl Models {
                             }
                             Field::PoolConfig => self.apply_config(&value),
                             Field::PoolKey => {
-                                if let Some(reference) = self.session_refs().get(index).cloned() {
+                                if let Some(reference) = self.key_refs().get(index).cloned() {
                                     if value.is_empty() {
                                         self.pool_keys.remove(&reference);
                                     } else {
                                         self.pool_keys.insert(reference, Zeroizing::new(value));
                                     }
-                                    self.settings_status = self.service().err().unwrap_or_default();
+                                    self.settings_status = match self.service() {
+                                        Ok(_) => "已更新本次运行的密钥。".into(),
+                                        Err(error) => error,
+                                    };
                                 }
                             }
-                        }
-                        if matches!(
-                            field,
-                            Field::Endpoint | Field::Model | Field::Image | Field::Key
-                        ) {
-                            self.settings_status.clear();
                         }
                     }
                 }
@@ -455,15 +494,24 @@ impl Models {
     }
 
     pub fn manga_service(&self) -> Result<Arc<ComicService>, String> {
-        let service = self.service()?;
-        if !service.pool().has_task("planner") || !service.pool().has_task("manga_image") {
-            return Err("请在模型库配置文本模型和图像模型。".into());
+        if self.profile.is_none() && self.settings.connections(|_| String::new()).is_empty() {
+            return Err("请先到「模型与连接」填写服务地址、文本和图像模型。".into());
         }
+        let service = self.service()?;
+        let status = service.pool().snapshot();
+        self.check_task(&status, "planner", "漫画分镜", Capability::Chat)?;
+        self.check_task(
+            &status,
+            "manga_image",
+            "漫画画面",
+            Capability::ImageGeneration,
+        )?;
         Ok(service)
     }
 
-    pub fn manga(&mut self, ui: &mut egui::Ui, app: &AndroidApp) {
+    pub fn manga(&mut self, ui: &mut egui::Ui, app: &AndroidApp) -> bool {
         let p = theme::palette(ui.visuals().dark_mode);
+        let mut model_settings = false;
         let previous = self.extras.layout;
         ui.label("拼页布局");
         ui.horizontal_wrapped(|ui| {
@@ -507,6 +555,14 @@ impl Models {
                 if !self.manga_source.is_empty() {
                     ui.label(self.manga_source.chars().take(160).collect::<String>());
                 }
+                model_settings = crate::mobile_ui::list_row(
+                    ui,
+                    "manga-models",
+                    "模型与连接",
+                    p.accent,
+                    p.accent_weak,
+                )
+                .clicked();
                 if ui
                     .add_enabled(
                         !self.manga_source.is_empty(),
@@ -549,6 +605,42 @@ impl Models {
             },
         );
         self.extension_status(ui);
+        model_settings
+    }
+
+    fn check_task(
+        &self,
+        status: &PoolStatus,
+        task: &str,
+        label: &str,
+        capability: Capability,
+    ) -> Result<(), String> {
+        let Some(binding) = status
+            .task_bindings
+            .get(task)
+            .filter(|binding| binding.requires == capability)
+        else {
+            return Err(format!(
+                "「{label}」还未绑定可用模型池，请在「模型与连接」配置。"
+            ));
+        };
+        let has_credential = status.pools.get(&binding.pool).is_some_and(|pool| {
+            status.models.iter().any(|model| {
+                pool.0.contains(&model.model_id)
+                    && self.profile.as_ref().is_none_or(|config| {
+                        config.models[&model.model_id]
+                            .capabilities
+                            .contains(&capability)
+                    })
+                    && model.ready_keys + model.cooling_keys > 0
+            })
+        });
+        if !has_credential {
+            return Err(format!(
+                "「{label}」的密钥缺失或已失效，请在「模型与连接」更新。"
+            ));
+        }
+        Ok(())
     }
 
     pub fn take_comic(&mut self) -> Option<tempfile::TempPath> {
@@ -585,230 +677,377 @@ impl Models {
         }
     }
 
-    pub fn configure(&mut self, ui: &mut egui::Ui, android: &AndroidApp, library: bool) {
-        let p = theme::palette(ui.visuals().dark_mode);
-        let working = self.result.is_some() || self.editing.is_some();
-        if !library || self.profile.is_some() {
-            if ui
-                .add_enabled(
-                    !working,
-                    egui::Button::new("编辑模型池 JSON").min_size(egui::vec2(120.0, 46.0)),
-                )
-                .clicked()
-            {
-                let value = self
-                    .profile
-                    .as_ref()
-                    .and_then(|config| serde_json::to_string_pretty(config).ok())
-                    .or_else(|| {
-                        let (config, _) = legacy_config(
-                            self.settings.connections(|_| String::new()),
-                            self.settings.strategy,
-                        );
-                        config.validate().ok()?;
-                        serde_json::to_string_pretty(&config).ok()
-                    })
-                    .unwrap_or_default();
-                self.edit_extra(
-                    android,
-                    Field::PoolConfig,
-                    "模型池 JSON",
-                    &value,
-                    3,
-                    1_048_576,
-                );
-            }
-            model_settings::show_status(ui, &self.pool);
-        }
-        if self.profile.is_some() {
-            ui.add_enabled_ui(!working, |ui| {
-                for (index, reference) in self.session_refs().into_iter().enumerate() {
-                    if mobile_ui_key(ui, &reference, self.pool_keys.contains_key(&reference))
-                        .clicked()
-                    {
-                        let secret = self
-                            .pool_keys
-                            .get(&reference)
-                            .map_or("", |key| key.as_str());
-                        match saf::edit_field(android, &reference, secret, 2, 2048) {
-                            Ok(()) => self.editing = Some((index, Field::PoolKey)),
-                            Err(error) => self.settings_status = error,
-                        }
-                    }
-                }
-                if ui.button("刷新池状态").clicked() {
-                    self.settings_status = self.service().err().unwrap_or_default();
-                }
-            });
-            if !self.settings_status.is_empty() {
-                ui.label(&self.settings_status);
-            }
-            return;
-        }
+    pub fn configure(&mut self, ui: &mut egui::Ui, android: &AndroidApp) {
+        let working =
+            self.result.is_some() || self.extension_task.is_some() || self.editing.is_some();
         ui.add_enabled_ui(!working, |ui| {
-            if !library {
-                ui.label(RichText::new("路由方式").strong().color(p.ink));
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.settings.strategy, Strategy::Ordered, "按顺序");
-                    ui.selectable_value(&mut self.settings.strategy, Strategy::RoundRobin, "轮询");
-                    ui.selectable_value(&mut self.settings.strategy, Strategy::Random, "随机");
-                });
-
-                let mut move_to = None;
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(self.selected > 0, egui::Button::new("提高优先级"))
-                        .clicked()
-                    {
-                        move_to = Some(self.selected - 1);
-                    }
-                    if ui
-                        .add_enabled(
-                            self.selected + 1 < self.settings.connections.len(),
-                            egui::Button::new("降低优先级"),
-                        )
-                        .clicked()
-                    {
-                        move_to = Some(self.selected + 1);
-                    }
-                });
-                if let Some(next) = move_to {
-                    self.settings.connections.swap(self.selected, next);
-                    self.keys.swap(self.selected, next);
-                    self.selected = next;
-                }
-                let config = &mut self.settings.connections[self.selected];
-                let mut concurrency = config.concurrency.unwrap_or(1);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("每分钟请求数");
-                    ui.add(egui::DragValue::new(&mut config.rpm).range(0..=10_000));
-                    ui.label("并发");
-                    if ui
-                        .add(egui::DragValue::new(&mut concurrency).range(1..=64))
-                        .changed()
-                    {
-                        config.concurrency = Some(concurrency);
-                    }
-                });
-                ui.label(
-                    RichText::new("每分钟 0 次表示不限")
-                        .size(12.0)
-                        .color(p.muted),
-                );
-            } else {
-                ui.label(RichText::new("服务商与模型").strong().color(p.ink));
-            }
-            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                for index in 0..self.settings.connections.len() {
-                    ui.selectable_value(&mut self.selected, index, format!("连接 {}", index + 1));
-                }
-                if ui
-                    .add_enabled(
-                        self.settings.connections.len() < MAX_CONNECTIONS,
-                        egui::Button::new("＋ 添加连接"),
-                    )
-                    .clicked()
-                {
-                    self.settings
-                        .connections
-                        .push(ConnectionSettings::default());
-                    self.keys.push(Zeroizing::new(String::new()));
-                    self.selected = self.settings.connections.len() - 1;
+                for (tab, label) in [
+                    (ModelTab::Providers, "服务商与密钥"),
+                    (ModelTab::Tasks, "任务路由"),
+                ] {
+                    let selected = self.model_tab == tab;
+                    let button =
+                        egui::Button::selectable(selected, label).min_size(egui::vec2(104.0, 44.0));
+                    if ui.add(button).clicked() {
+                        self.model_tab = tab;
+                    }
                 }
             });
-            let current = &self.settings.connections[self.selected];
-            let key = &self.keys[self.selected];
-            let fields = [
-                (
-                    Field::Endpoint,
-                    "服务地址",
-                    current.endpoint.as_str(),
-                    1,
-                    2048,
-                ),
-                (
-                    Field::Model,
-                    "文本模型",
-                    current.text_model.as_str(),
-                    0,
-                    256,
-                ),
-                (
-                    Field::Image,
-                    "图像模型",
-                    current.image_model.as_str(),
-                    0,
-                    256,
-                ),
-                (Field::Key, "API 密钥", key.as_str(), 2, 4096),
-            ];
-            let mut edit = None;
-            ui.add_space(10.0);
-            for (field, label, value, mode, limit) in fields {
-                if !library && matches!(field, Field::Image) {
-                    continue;
-                }
-                ui.label(RichText::new(label).color(p.muted).size(13.0));
-                let display = if matches!(field, Field::Key) && !value.is_empty() {
-                    "已填写 ······"
-                } else if value.is_empty() {
-                    "点按填写"
-                } else {
-                    value
-                };
-                if crate::mobile_ui::list_row(ui, label, display, p.ink, p.surface2).clicked() {
-                    edit = Some((field, label, value, mode, limit));
-                }
-                ui.add_space(4.0);
+            ui.add_space(8.0);
+            match (self.model_tab, self.profile.is_some()) {
+                (ModelTab::Providers, false) => self.edit_legacy(ui, android),
+                (ModelTab::Providers, true) => self.edit_pool_keys(ui, android),
+                (ModelTab::Tasks, _) => self.edit_tasks(ui),
             }
-            if let Some((field, label, value, mode, limit)) = edit {
-                match saf::edit_field(android, label, value, mode, limit) {
-                    Ok(()) => self.editing = Some((self.selected, field)),
-                    Err(error) => self.settings_status = error,
-                }
-            }
-            ui.label(
-                RichText::new("密钥只在本次运行中使用。")
-                    .size(12.0)
-                    .color(p.muted),
-            );
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
+            ui.add_space(8.0);
+            crate::ui::disclosure(ui, "高级配置", false, |ui| {
+                ui.label("可粘贴新版模型池 JSON。保存前会校验服务商、模型能力和任务绑定。");
                 if ui
-                    .add_sized(
-                        [94.0, 48.0],
-                        egui::Button::new(RichText::new("保存配置").color(p.on_accent))
-                            .fill(p.accent),
-                    )
+                    .add(egui::Button::new("编辑 JSON").min_size(egui::vec2(100.0, 44.0)))
                     .clicked()
                 {
-                    self.settings_status = match self
-                        .service()
-                        .and_then(|_| model_settings::write_settings(&self.path, &self.settings))
-                    {
-                        Ok(()) => "已保存模型池。".into(),
-                        Err(error) => error,
-                    };
-                }
-                if ui
-                    .add_enabled(
-                        self.settings.connections.len() > 1,
-                        egui::Button::new("移除此连接").min_size(egui::vec2(96.0, 48.0)),
-                    )
-                    .clicked()
-                {
-                    self.settings.connections.remove(self.selected);
-                    self.keys.remove(self.selected);
-                    self.selected = self.selected.min(self.settings.connections.len() - 1);
-                    self.settings_status.clear();
+                    self.edit_json(android);
                 }
             });
         });
         if !self.settings_status.is_empty() {
             ui.label(&self.settings_status);
         }
+        if self.pool.status().is_some() {
+            model_settings::show_status(ui, &self.pool);
+        }
+    }
+
+    fn edit_json(&mut self, android: &AndroidApp) {
+        let value = self
+            .profile
+            .as_ref()
+            .and_then(|config| serde_json::to_string_pretty(config).ok())
+            .or_else(|| {
+                let (config, _) = legacy_config(
+                    self.settings.connections(|_| String::new()),
+                    self.settings.strategy,
+                );
+                config.validate().ok()?;
+                serde_json::to_string_pretty(&config).ok()
+            })
+            .unwrap_or_default();
+        match saf::edit_field(android, "模型池 JSON", &value, 3, 1_048_576) {
+            Ok(()) => self.editing = Some((0, Field::PoolConfig)),
+            Err(error) => self.settings_status = error,
+        }
+    }
+
+    fn edit_pool_keys(&mut self, ui: &mut egui::Ui, android: &AndroidApp) {
+        let Some(config) = &self.profile else { return };
+        let p = theme::palette(ui.visuals().dark_mode);
+        for (id, provider) in &config.providers {
+            ui.label(RichText::new(id).strong().color(p.ink));
+            ui.label(RichText::new(&provider.base_url).small().color(p.muted));
+            let models = config
+                .models
+                .values()
+                .filter(|model| model.provider == *id)
+                .map(|model| model.model_name.as_str())
+                .collect::<Vec<_>>();
+            if !models.is_empty() {
+                ui.small(models.join(" · "));
+            }
+            if provider.keys.is_empty() {
+                ui.small("以无密钥模式连接");
+            }
+            ui.add_space(4.0);
+        }
+        let references = self.key_refs();
+        if !references.is_empty() {
+            ui.label("密钥只在本次运行中使用。桌面导入的 env: 引用也可在此填写。");
+        }
+        for (index, reference) in references.into_iter().enumerate() {
+            if mobile_ui_key(ui, &reference, self.pool_keys.contains_key(&reference)).clicked() {
+                let secret = self
+                    .pool_keys
+                    .get(&reference)
+                    .map_or("", |key| key.as_str());
+                match saf::edit_field(android, &reference, secret, 2, 2048) {
+                    Ok(()) => self.editing = Some((index, Field::PoolKey)),
+                    Err(error) => self.settings_status = error,
+                }
+            }
+        }
+        if ui
+            .add(egui::Button::new("检查模型池配置").min_size(egui::vec2(114.0, 44.0)))
+            .clicked()
+        {
+            self.settings_status = self.service().map_or_else(
+                |error| error,
+                |_| "模型池已加载，可在「模型池状态」查看可用密钥和最近调用。".into(),
+            );
+        }
+    }
+
+    fn edit_tasks(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui.visuals().dark_mode);
+        let Some(config) = &self.profile else {
+            if self.settings.connections(|_| String::new()).is_empty() {
+                ui.label("请先在「服务商与密钥」填写服务地址和模型名称。");
+                if ui.button("添加服务商").clicked() {
+                    self.model_tab = ModelTab::Providers;
+                }
+                return;
+            }
+            ui.label("文本模型用于阅读 AI 和分镜，图像模型用于漫画画面。");
+            let previous = self.settings.strategy;
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.settings.strategy, Strategy::Ordered, "按顺序");
+                ui.selectable_value(&mut self.settings.strategy, Strategy::RoundRobin, "轮询");
+                ui.selectable_value(&mut self.settings.strategy, Strategy::Random, "随机");
+            });
+            if previous != self.settings.strategy {
+                self.settings_status.clear();
+            }
+            if ui
+                .add(egui::Button::new("保存配置").min_size(egui::vec2(94.0, 44.0)))
+                .clicked()
+            {
+                self.save_legacy();
+            }
+            return;
+        };
+        let mut changes = Vec::new();
+        for (task, label, capability) in TASKS {
+            ui.label(RichText::new(label).strong().color(p.ink));
+            let choices = config
+                .pools
+                .iter()
+                .filter(|(_, pool)| {
+                    pool.0
+                        .iter()
+                        .any(|id| config.models[id].capabilities.contains(&capability))
+                })
+                .map(|(id, _)| id);
+            let original = config.task_bindings.get(task);
+            let mut pool = original.map(|binding| binding.pool.clone());
+            let mut strategy = original.map_or(PoolStrategy::Ordered, |binding| binding.strategy);
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt(("android-task-pool", task))
+                    .selected_text(pool.as_deref().unwrap_or("未绑定"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut pool, None, "未绑定");
+                        for id in choices {
+                            ui.selectable_value(&mut pool, Some(id.clone()), id);
+                        }
+                    });
+                if pool.is_some() {
+                    let label = ROUTE_STRATEGIES
+                        .iter()
+                        .find(|(value, _)| *value == strategy)
+                        .map_or("", |(_, label)| *label);
+                    egui::ComboBox::from_id_salt(("android-task-strategy", task))
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            for (value, label) in ROUTE_STRATEGIES {
+                                ui.selectable_value(&mut strategy, value, label);
+                            }
+                        });
+                }
+            });
+            if pool.as_deref() != original.map(|binding| binding.pool.as_str())
+                || original.is_some_and(|binding| binding.strategy != strategy)
+            {
+                changes.push((
+                    task,
+                    pool.map(|pool| TaskBinding {
+                        pool,
+                        strategy,
+                        requires: capability,
+                    }),
+                ));
+            }
+            ui.add_space(4.0);
+        }
+        if changes.is_empty() {
+            return;
+        }
+        let mut config = config.clone();
+        for (task, next) in changes {
+            if let Some(binding) = next {
+                config.task_bindings.insert(task.into(), binding);
+            } else {
+                config.task_bindings.remove(task);
+            }
+        }
+        self.save_pool_config(config);
+    }
+
+    fn edit_legacy(&mut self, ui: &mut egui::Ui, android: &AndroidApp) {
+        let p = theme::palette(ui.visuals().dark_mode);
+        crate::ui::section_header(
+            ui,
+            p,
+            "连接",
+            Some("填写 OpenAI 兼容服务的 API 地址，以及文本模型或图像模型的名称。"),
+        );
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            for index in 0..self.settings.connections.len() {
+                let caption = format!("连接 {}", index + 1);
+                if ui
+                    .add(
+                        egui::Button::selectable(index == self.selected, caption)
+                            .min_size(egui::vec2(72.0, 44.0)),
+                    )
+                    .clicked()
+                {
+                    self.selected = index;
+                    self.settings_status.clear();
+                }
+            }
+            if ui
+                .add_enabled(
+                    self.settings.connections.len() < MAX_CONNECTIONS,
+                    egui::Button::new("添加连接").min_size(egui::vec2(82.0, 44.0)),
+                )
+                .clicked()
+            {
+                self.settings
+                    .connections
+                    .push(ConnectionSettings::default());
+                self.keys.push(Zeroizing::new(String::new()));
+                self.selected = self.settings.connections.len() - 1;
+                self.settings_status.clear();
+            }
+        });
+        crate::ui::disclosure(ui, "连接优先级与限制", false, |ui| {
+            let mut move_to = None;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(self.selected > 0, egui::Button::new("提高优先级"))
+                    .clicked()
+                {
+                    move_to = Some(self.selected - 1);
+                }
+                if ui
+                    .add_enabled(
+                        self.selected + 1 < self.settings.connections.len(),
+                        egui::Button::new("降低优先级"),
+                    )
+                    .clicked()
+                {
+                    move_to = Some(self.selected + 1);
+                }
+            });
+            if let Some(next) = move_to {
+                self.settings.connections.swap(self.selected, next);
+                self.keys.swap(self.selected, next);
+                self.selected = next;
+            }
+            let config = &mut self.settings.connections[self.selected];
+            let mut concurrency = config.concurrency.unwrap_or(1);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("每分钟请求数");
+                ui.add(egui::DragValue::new(&mut config.rpm).range(0..=10_000));
+                ui.label("并发");
+                if ui
+                    .add(egui::DragValue::new(&mut concurrency).range(1..=64))
+                    .changed()
+                {
+                    config.concurrency = Some(concurrency);
+                }
+            });
+            ui.label(
+                RichText::new("每分钟 0 次表示不限")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        });
+        let current = &self.settings.connections[self.selected];
+        let key = &self.keys[self.selected];
+        let fields = [
+            (
+                Field::Endpoint,
+                "服务地址",
+                current.endpoint.as_str(),
+                1,
+                2048,
+            ),
+            (
+                Field::Model,
+                "文本模型",
+                current.text_model.as_str(),
+                0,
+                256,
+            ),
+            (
+                Field::Image,
+                "图像模型",
+                current.image_model.as_str(),
+                0,
+                256,
+            ),
+            (Field::Key, "API 密钥", key.as_str(), 2, 4096),
+        ];
+        let mut edit = None;
+        ui.add_space(10.0);
+        for (field, label, value, mode, limit) in fields {
+            ui.label(RichText::new(label).color(p.muted).size(13.0));
+            let display = if matches!(field, Field::Key) && !value.is_empty() {
+                "已填写 ······"
+            } else if value.is_empty() {
+                "点按填写"
+            } else {
+                value
+            };
+            if crate::mobile_ui::list_row(ui, label, display, p.ink, p.surface2).clicked() {
+                edit = Some((field, label, value, mode, limit));
+            }
+            ui.add_space(4.0);
+        }
+        if let Some((field, label, value, mode, limit)) = edit {
+            match saf::edit_field(android, label, value, mode, limit) {
+                Ok(()) => self.editing = Some((self.selected, field)),
+                Err(error) => self.settings_status = error,
+            }
+        }
+        ui.label(
+            RichText::new("密钥只在本次运行中使用。")
+                .size(12.0)
+                .color(p.muted),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_sized(
+                    [94.0, 48.0],
+                    egui::Button::new(RichText::new("保存配置").color(p.on_accent)).fill(p.accent),
+                )
+                .clicked()
+            {
+                self.save_legacy();
+            }
+            if ui
+                .add_enabled(
+                    self.settings.connections.len() > 1,
+                    egui::Button::new("移除此连接").min_size(egui::vec2(96.0, 48.0)),
+                )
+                .clicked()
+            {
+                self.settings.connections.remove(self.selected);
+                self.keys.remove(self.selected);
+                self.selected = self.selected.min(self.settings.connections.len() - 1);
+                self.settings_status.clear();
+            }
+        });
+    }
+
+    fn save_legacy(&mut self) {
+        self.settings_status = match self
+            .service()
+            .and_then(|_| model_settings::write_settings(&self.path, &self.settings))
+        {
+            Ok(()) => "已保存模型连接。".into(),
+            Err(error) => error,
+        };
     }
 
     pub fn assistant(&mut self, ui: &mut egui::Ui) -> bool {
@@ -895,36 +1134,50 @@ impl Models {
         }
     }
 
-    fn session_refs(&self) -> Vec<String> {
+    fn key_refs(&self) -> Vec<String> {
         self.profile
             .as_ref()
             .into_iter()
             .flat_map(|config| config.providers.values())
             .flat_map(|provider| &provider.keys)
-            .filter(|reference| reference.starts_with("session:"))
             .cloned()
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
     }
 
     fn apply_config(&mut self, value: &str) {
-        self.settings_status =
-            match model_settings::parse_config(value.as_bytes()).and_then(|config| {
-                model_settings::write_config(&self.path, &config)?;
-                if self.profile.as_ref() != Some(&config) {
-                    self.pool_keys.clear();
-                }
+        match model_settings::parse_config(value.as_bytes()) {
+            Ok(config) => self.save_pool_config(config),
+            Err(error) => self.settings_status = error,
+        }
+    }
+
+    fn save_pool_config(&mut self, config: Config) {
+        let mut keys = self.pool_keys.clone();
+        keys.retain(|reference, _| {
+            self.profile.as_ref().is_some_and(|old| {
+                let uses = credential_endpoints(old, reference);
+                !uses.is_empty() && uses == credential_endpoints(&config, reference)
+            })
+        });
+        self.settings_status = match model_settings::write_config(&self.path, &config)
+            .and_then(|_| self.pool.configured(&config, &keys))
+        {
+            Ok(_) => {
+                self.pool_keys = keys;
                 self.profile = Some(config);
-                self.service()?;
-                Ok(())
-            }) {
-                Ok(()) => "已保存模型池配置。".into(),
-                Err(error) => error,
-            };
+                "已保存模型池配置。".into()
+            }
+            Err(error) => error,
+        };
     }
 
     fn send(&mut self, ctx: &egui::Context) {
+        if self.profile.is_none() && self.settings.connections(|_| String::new()).is_empty() {
+            self.reply = Some(Err("请先到「模型与连接」填写服务地址和文本模型。".into()));
+            return;
+        }
         let service = match self.service() {
             Ok(service) => service,
             Err(error) => {
@@ -932,6 +1185,18 @@ impl Models {
                 return;
             }
         };
+        let status = service.pool().snapshot();
+        let (task, label) = match self.action {
+            Action::Summarize => ("summary", "阅读总结"),
+            Action::Translate if status.task_bindings.contains_key("translate") => {
+                ("translate", "选区翻译")
+            }
+            _ => ("reply", "阅读解释"),
+        };
+        if let Err(error) = self.check_task(&status, task, label, Capability::Chat) {
+            self.reply = Some(Err(error));
+            return;
+        }
         let (send, receive) = bounded(1);
         let action = self.action;
         let language = if action == Action::Translate {
@@ -983,6 +1248,15 @@ impl Models {
             Err(error) => self.reply = Some(Err(error.to_string())),
         }
     }
+}
+
+fn credential_endpoints<'a>(config: &'a Config, reference: &str) -> BTreeSet<(&'a str, &'a str)> {
+    config
+        .providers
+        .iter()
+        .filter(|(_, provider)| provider.keys.iter().any(|key| key == reference))
+        .map(|(id, provider)| (id.as_str(), provider.base_url.as_str()))
+        .collect()
 }
 
 fn mobile_ui_key(ui: &mut egui::Ui, reference: &str, configured: bool) -> egui::Response {

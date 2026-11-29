@@ -1,5 +1,37 @@
 use eframe::egui::{self, Color32, FontId, Stroke, TextStyle, Visuals};
 
+#[cfg(not(target_os = "android"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppTheme {
+    Light,
+    Paper,
+    Dark,
+}
+
+#[cfg(not(target_os = "android"))]
+impl AppTheme {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "light" => Some(Self::Light),
+            "paper" => Some(Self::Paper),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Paper => "paper",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn night(self) -> bool {
+        self == Self::Dark
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub bg: Color32,
@@ -38,14 +70,14 @@ pub fn palette(night: bool) -> Palette {
             surface: Color32::from_rgb(255, 253, 249),
             surface2: Color32::from_rgb(241, 238, 231),
             ink: Color32::from_rgb(28, 27, 25),
-            muted: Color32::from_rgb(119, 115, 107),
-            line: Color32::from_rgb(227, 222, 212),
-            accent: Color32::from_rgb(46, 125, 107),
+            muted: Color32::from_rgb(99, 95, 86),
+            line: Color32::from_rgb(225, 219, 207),
+            accent: Color32::from_rgb(39, 113, 96),
             on_accent: Color32::from_rgb(255, 253, 249),
             accent2: Color32::from_rgb(79, 155, 135),
             accent_weak: Color32::from_rgb(228, 240, 235),
             danger: Color32::from_rgb(179, 64, 47),
-            success: Color32::from_rgb(46, 125, 107),
+            success: Color32::from_rgb(39, 113, 96),
         }
     }
 }
@@ -89,7 +121,7 @@ impl Tokens {
             motion_fast: 0.14,
             motion_panel: 0.22,
             shadow_alpha: 92,
-            card_shadow_alpha: 22,
+            card_shadow_alpha: 15,
         }
     }
 
@@ -165,32 +197,32 @@ pub fn visuals_with_tokens(night: bool, tokens: Tokens) -> Visuals {
     v.widgets.noninteractive.expansion = 0.0;
 
     v.widgets.inactive.bg_fill = p.surface;
-    v.widgets.inactive.weak_bg_fill = p.surface2;
+    v.widgets.inactive.weak_bg_fill = p.surface;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.line);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.ink);
     v.widgets.inactive.corner_radius = tokens.radius_sm;
-    v.widgets.inactive.expansion = 1.0;
+    v.widgets.inactive.expansion = 0.0;
 
     v.widgets.hovered.bg_fill = p.surface2;
     v.widgets.hovered.weak_bg_fill = p.surface2;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, mix(p.accent, p.line, 0.55));
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.ink);
     v.widgets.hovered.corner_radius = tokens.radius_sm;
-    v.widgets.hovered.expansion = 1.5;
+    v.widgets.hovered.expansion = 0.0;
 
     v.widgets.active.bg_fill = p.accent_weak;
     v.widgets.active.weak_bg_fill = p.accent_weak;
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.accent);
     v.widgets.active.corner_radius = tokens.radius_sm;
-    v.widgets.active.expansion = 1.0;
+    v.widgets.active.expansion = 0.0;
 
     v.widgets.open.bg_fill = p.surface2;
     v.widgets.open.weak_bg_fill = p.surface2;
     v.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.line);
     v.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.ink);
     v.widgets.open.corner_radius = tokens.radius_sm;
-    v.widgets.open.expansion = 1.0;
+    v.widgets.open.expansion = 0.0;
 
     v
 }

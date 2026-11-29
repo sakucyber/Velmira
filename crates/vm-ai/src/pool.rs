@@ -120,6 +120,8 @@ pub struct ModelStatus {
     pub cooling_keys: usize,
     pub rejected_keys: usize,
     pub missing_keys: usize,
+    #[serde(skip)]
+    pub capabilities: Vec<Capability>,
 }
 
 #[derive(Serialize)]
@@ -411,6 +413,7 @@ impl Pool {
                         .filter(|key| matches!(key, KeyHealth::Rejected))
                         .count(),
                     missing_keys: self.endpoints[model.provider].missing_keys,
+                    capabilities: model.entry.capabilities.clone(),
                 }
             })
             .collect();

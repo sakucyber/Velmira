@@ -1,6 +1,10 @@
 # Velmira
 
-Velmira 是一个本地优先的小说与漫画阅读器。当前公开版本是使用 Rust、egui 和 SQLite 构建的原生桌面预览版，支持导入 TXT、EPUB 和 CBZ，在本机保存书库、阅读进度、书签与批注。
+Velmira 是一个本地优先的小说与漫画阅读器。此仓库是使用 Rust、egui 和 SQLite 构建的新版重写，支持 Android、Linux、Windows 和 macOS。旧版见 [Velmira-old](https://github.com/sakucyber/Velmira-old)。
+
+本项目由 Codex 辅助完成。
+
+[下载 0.1.0](https://github.com/sakucyber/Velmira/releases/tag/v0.1.0)。新版支持导入 TXT、EPUB 和 CBZ，在本机保存书库、阅读进度、书签与批注。
 
 AI 小说转漫画通过可配置的模型池调用文本与图像服务。设备配对使用一次性配对码和端到端加密信道，不依赖账号或云端业务服务器。
 
@@ -38,7 +42,7 @@ AI 小说转漫画通过可配置的模型池调用文本与图像服务。设�
 - 支持 RPM、并发限制、重试、冷却和故障转移。
 - 导出 CBZ 并重新加入本地书库。
 
-模型池配置位于应用数据目录的 `ai-model-pool.json`。API Key 在“小说转漫画”窗口内填写，只用于当前运行，不写入配置文件。
+在「模型与连接」中配置提供商、模型池和任务路由。模型池配置位于应用数据目录的 `ai-model-pool.json`。配置文件保存密钥引用。Windows 支持用系统凭据保护在应用中填写的密钥。以下为仍可读取的旧版连接格式。
 
 ```json
 {
@@ -148,6 +152,7 @@ cargo run --release --locked -p velmira-native -- --import ./book.epub
 
 ```text
 apps/desktop/          原生桌面应用、阅读器、漫画生成与更新界面
+apps/android/          原生 Android 阅读器、模型配置与设备同步
 crates/vm-ai/          文本/图像请求、模型池和故障转移
 crates/vm-core/        书籍、章节、段落和定位等核心模型
 crates/vm-format/      TXT、EPUB、CBZ 解析
@@ -161,7 +166,7 @@ scripts/               原生打包脚本
 
 ## 当前状态
 
-这是原生桌面预览版。当前公开树不包含 Android 客户端；全书分析、人物卡冻结、逐格原文定位、语音朗读和跨设备书籍下载仍属于后续工作。
+桌面端可在小说阅读页打开漫画项目，并在「小说转漫剧」中导出带字幕的竖屏 MP4。MP4 导出需要外部 FFmpeg。
 
 ## 许可证
 

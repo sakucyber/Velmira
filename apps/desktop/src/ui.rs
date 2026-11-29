@@ -1,6 +1,6 @@
 use eframe::egui::{self, Color32, Response, RichText, Ui};
 
-use crate::theme::{Palette, Tokens};
+use crate::theme::{mix, Palette, Tokens};
 
 pub fn card<R>(
     ui: &mut Ui,
@@ -18,28 +18,50 @@ pub fn card<R>(
             spread: 0,
             color: Color32::from_black_alpha(tokens.card_shadow_alpha),
         })
-        .inner_margin(egui::Margin::symmetric(14, 12))
+        .inner_margin(egui::Margin::symmetric(16, 14))
         .show(ui, add_contents)
 }
 
 pub fn primary_button(ui: &mut Ui, palette: Palette, tokens: Tokens, label: &str) -> Response {
-    ui.add_sized(
-        [ui.available_width(), tokens.control_height],
-        egui::Button::new(RichText::new(label).strong().color(palette.on_accent))
-            .fill(palette.accent)
-            .stroke(egui::Stroke::NONE)
-            .corner_radius(tokens.radius_sm),
-    )
+    ui.scope(|ui| {
+        let foreground = if ui.is_enabled() {
+            palette.on_accent
+        } else {
+            palette.muted
+        };
+        let visuals = &mut ui.visuals_mut().widgets;
+        visuals.noninteractive.weak_bg_fill = palette.surface2;
+        for (state, fill) in [
+            (&mut visuals.inactive, palette.accent),
+            (&mut visuals.hovered, mix(palette.accent, palette.ink, 0.09)),
+            (&mut visuals.active, mix(palette.accent, palette.ink, 0.16)),
+        ] {
+            state.weak_bg_fill = fill;
+            state.bg_stroke = egui::Stroke::new(1.0_f32, fill);
+        }
+        let response = ui.add_sized(
+            [ui.available_width(), tokens.control_height],
+            egui::Button::new(RichText::new(label).strong().color(foreground))
+                .corner_radius(tokens.radius_sm),
+        );
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                response.rect.shrink(3.0),
+                5,
+                egui::Stroke::new(1.0_f32, palette.on_accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        response
+    })
+    .inner
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn secondary_button(ui: &mut Ui, palette: Palette, tokens: Tokens, label: &str) -> Response {
     ui.add_sized(
         [ui.available_width(), tokens.control_height],
-        egui::Button::new(RichText::new(label).color(palette.ink))
-            .fill(palette.surface2)
-            .stroke(egui::Stroke::new(1.0_f32, palette.line))
-            .corner_radius(tokens.radius_sm),
+        egui::Button::new(RichText::new(label).color(palette.ink)).corner_radius(tokens.radius_sm),
     )
 }
 
@@ -49,33 +71,19 @@ pub fn disclosure<R>(
     default_open: bool,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) {
-    let id = ui.id().with(title);
-    let state = egui::collapsing_header::CollapsingState::load_with_default_open(
-        ui.ctx(),
-        id,
-        default_open,
-    );
-    let icon = if state.openness(ui.ctx()) > 0.5 {
-        "▼"
-    } else {
-        "▶"
-    };
-    state
-        .show_header(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(icon).size(11.0));
-                ui.label(egui::RichText::new(title).strong());
-            });
-        })
-        .body(|ui| add_contents(ui));
+    egui::CollapsingHeader::new(RichText::new(title).strong())
+        .default_open(default_open)
+        .show(ui, add_contents);
 }
 
 pub fn section_header(ui: &mut Ui, palette: Palette, title: &str, caption: Option<&str>) {
-    ui.label(RichText::new(title).size(18.0).strong().color(palette.ink));
-    if let Some(caption) = caption {
-        ui.label(RichText::new(caption).size(12.0).color(palette.muted));
-    }
-    ui.add_space(6.0);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(RichText::new(title).size(19.0).strong().color(palette.ink));
+        if let Some(caption) = caption {
+            ui.label(RichText::new(caption).size(13.0).color(palette.muted));
+        }
+    });
 }
 
 pub fn status_chip(ui: &mut Ui, palette: Palette, label: &str, healthy: bool) -> Response {
@@ -87,29 +95,28 @@ pub fn status_chip(ui: &mut Ui, palette: Palette, label: &str, healthy: bool) ->
     let fill = if healthy {
         palette.accent_weak
     } else {
-        Color32::from_rgb(64, 35, 34)
+        mix(palette.surface, palette.danger, 0.12)
     };
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.0).color(color))
-            .fill(fill)
-            .stroke(egui::Stroke::NONE)
-            .corner_radius(99),
-    )
+    chip(ui, label, color, fill)
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn neutral_chip(ui: &mut Ui, palette: Palette, label: &str) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(82.0, 26.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 13.0, palette.surface2);
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::proportional(12.0),
-        palette.muted,
-    );
+    chip(ui, label, palette.muted, palette.surface2);
 }
 
+fn chip(ui: &mut Ui, label: &str, foreground: Color32, background: Color32) -> Response {
+    egui::Frame::new()
+        .fill(background)
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(label).size(12.0).color(foreground)).extend());
+        })
+        .response
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn metric_card(
     ui: &mut Ui,
     palette: Palette,
@@ -135,30 +142,22 @@ pub fn metric_card(
 }
 
 pub fn empty_state(ui: &mut Ui, palette: Palette, title: &str, message: &str) {
-    let width = ui.available_width().min(440.0);
-    let height = 176.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 14, palette.surface);
-    ui.painter().rect_stroke(
-        rect,
-        14,
-        egui::Stroke::new(1.0_f32, palette.line),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().text(
-        rect.center() + egui::vec2(0.0, -20.0),
-        egui::Align2::CENTER_CENTER,
-        title,
-        egui::FontId::proportional(18.0),
-        palette.ink,
-    );
-    ui.painter().text(
-        rect.center() + egui::vec2(0.0, 16.0),
-        egui::Align2::CENTER_CENTER,
-        message,
-        egui::FontId::proportional(12.0),
-        palette.muted,
-    );
+    const HORIZONTAL_MARGIN: i8 = 24;
+    let width = (ui.available_width().min(440.0) - f32::from(HORIZONTAL_MARGIN) * 2.0).max(0.0);
+    egui::Frame::new()
+        .fill(palette.surface)
+        .stroke(egui::Stroke::new(1.0_f32, palette.line))
+        .corner_radius(14)
+        .inner_margin(egui::Margin::symmetric(HORIZONTAL_MARGIN, 32))
+        .show(ui, |ui| {
+            ui.set_width(width);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(title).size(18.0).strong().color(palette.ink));
+                ui.add(
+                    egui::Label::new(RichText::new(message).size(13.0).color(palette.muted)).wrap(),
+                );
+            });
+        });
 }
 
 #[cfg(not(target_os = "android"))]
@@ -234,7 +233,8 @@ pub fn book_card(
 pub enum NavAction {
     Library,
     Preferences,
-    Manga,
+    ReadingAi,
+    Drama,
     Models,
     Settings,
     Plugins,
@@ -242,77 +242,60 @@ pub enum NavAction {
 }
 
 #[cfg(not(target_os = "android"))]
-fn nav_icon(ui: &mut Ui, action: NavAction, color: Color32, center: egui::Pos2) {
-    let painter = ui.painter();
+fn nav_icon(painter: &egui::Painter, action: NavAction, color: Color32, center: egui::Pos2) {
     let stroke = egui::Stroke::new(1.6_f32, color);
+    let point = |x, y| center + egui::vec2(x, y);
+    let line = |points: &[(f32, f32)]| {
+        painter.add(egui::Shape::line(
+            points.iter().map(|&(x, y)| point(x, y)).collect(),
+            stroke,
+        ));
+    };
     match action {
         NavAction::Library => {
-            for offset in [-7.0, 0.0, 7.0] {
-                painter.line_segment(
-                    [
-                        center + egui::vec2(offset, -8.0),
-                        center + egui::vec2(offset, 8.0),
-                    ],
-                    stroke,
-                );
-            }
-        }
-        NavAction::Manga => {
-            painter.rect_stroke(
-                egui::Rect::from_center_size(center, egui::vec2(18.0, 16.0)),
-                2,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-            painter.line_segment(
-                [
-                    center + egui::vec2(0.0, -8.0),
-                    center + egui::vec2(0.0, 8.0),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    center + egui::vec2(-9.0, 0.0),
-                    center + egui::vec2(9.0, 0.0),
-                ],
-                stroke,
-            );
-        }
-        NavAction::Models => {
-            for offset in [-5.0, 5.0] {
+            for offset in [-7.0, -1.5] {
                 painter.rect_stroke(
-                    egui::Rect::from_center_size(
-                        center + egui::vec2(offset, 0.0),
-                        egui::vec2(8.0, 14.0),
-                    ),
-                    2,
+                    egui::Rect::from_min_size(point(offset, -7.5), egui::vec2(4.5, 15.0)),
+                    1,
                     stroke,
                     egui::StrokeKind::Inside,
                 );
             }
+            line(&[(5.0, -7.0), (8.5, 7.0)]);
         }
-        NavAction::Preferences => {
+        NavAction::ReadingAi => {
+            line(&[
+                (0.0, -8.0),
+                (2.4, -2.4),
+                (8.0, 0.0),
+                (2.4, 2.4),
+                (0.0, 8.0),
+                (-2.4, 2.4),
+                (-8.0, 0.0),
+                (-2.4, -2.4),
+                (0.0, -8.0),
+            ]);
+        }
+        NavAction::Drama => {
             painter.rect_stroke(
-                egui::Rect::from_center_size(center, egui::vec2(16.0, 18.0)),
-                2,
+                egui::Rect::from_center_size(center, egui::vec2(18.0, 15.0)),
+                3,
                 stroke,
                 egui::StrokeKind::Inside,
             );
-            painter.line_segment(
-                [
-                    center + egui::vec2(-5.0, -4.0),
-                    center + egui::vec2(5.0, -4.0),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    center + egui::vec2(-5.0, 2.0),
-                    center + egui::vec2(5.0, 2.0),
-                ],
-                stroke,
-            );
+            line(&[(-2.0, -3.5), (4.0, 0.0), (-2.0, 3.5), (-2.0, -3.5)]);
+        }
+        NavAction::Models => {
+            line(&[(-6.0, 3.5), (0.0, -5.0), (6.0, 3.5)]);
+            painter.circle_filled(point(0.0, -5.0), 2.4, color);
+            painter.circle_filled(point(-6.0, 3.5), 2.4, color);
+            painter.circle_filled(point(6.0, 3.5), 2.4, color);
+        }
+        NavAction::Preferences => {
+            for (y, x) in [(-6.0, -3.0), (0.0, 4.0), (6.0, -1.0)] {
+                line(&[(-8.0, y), (8.0, y)]);
+                painter.circle_filled(point(x, y), 2.5, color);
+            }
         }
         NavAction::Plugins => {
             for (x, y) in [(-5.0, -5.0), (5.0, -5.0), (-5.0, 5.0), (5.0, 5.0)] {
@@ -325,26 +308,33 @@ fn nav_icon(ui: &mut Ui, action: NavAction, color: Color32, center: egui::Pos2) 
             }
         }
         NavAction::Settings => {
-            painter.circle_stroke(center, 7.0, stroke);
-            painter.line_segment(
-                [
-                    center + egui::vec2(-4.0, 0.0),
-                    center + egui::vec2(4.0, 0.0),
-                ],
-                stroke,
-            );
+            line(&[(-7.0, -3.5), (7.0, -3.5), (3.5, -7.0)]);
+            line(&[(7.0, 3.5), (-7.0, 3.5), (-3.5, 7.0)]);
         }
         NavAction::About => {
-            painter.circle_stroke(center, 7.0, stroke);
-            painter.text(
-                center,
-                egui::Align2::CENTER_CENTER,
-                "i",
-                egui::FontId::proportional(11.0),
-                color,
-            );
+            painter.circle_stroke(center, 8.0, stroke);
+            painter.circle_filled(point(0.0, -3.5), 1.1, color);
+            line(&[(0.0, -0.5), (0.0, 4.0)]);
         }
     }
+}
+
+#[cfg(not(target_os = "android"))]
+const NAV_ITEM_HEIGHT: f32 = 38.0;
+#[cfg(not(target_os = "android"))]
+const NAV_INDICATOR_HEIGHT: f32 = 20.0;
+
+#[cfg(not(target_os = "android"))]
+fn nav_item_width(expansion: f32) -> f32 {
+    52.0 + (168.0 - 52.0) * expansion
+}
+
+#[cfg(not(target_os = "android"))]
+fn nav_indicator_rect(x: f32, y: f32) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(x + 3.0, y + (NAV_ITEM_HEIGHT - NAV_INDICATOR_HEIGHT) * 0.5),
+        egui::vec2(3.0, NAV_INDICATOR_HEIGHT),
+    )
 }
 
 #[cfg(not(target_os = "android"))]
@@ -353,72 +343,178 @@ pub fn nav_rail(
     palette: Palette,
     tokens: Tokens,
     active: NavAction,
+    expansion: f32,
     chinese: bool,
+    toggle: &mut bool,
 ) -> Option<NavAction> {
-    let mut selected = None;
-    ui.add_space(tokens.space_sm);
-    for (action, zh, en) in [
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        nav_rows(ui, palette, tokens, active, expansion, chinese, toggle)
+    })
+    .inner
+}
+
+#[cfg(not(target_os = "android"))]
+fn nav_rows(
+    ui: &mut Ui,
+    palette: Palette,
+    tokens: Tokens,
+    active: NavAction,
+    expansion: f32,
+    chinese: bool,
+    toggle: &mut bool,
+) -> Option<NavAction> {
+    let items = [
         (NavAction::Library, "书架", "Library"),
+        (NavAction::ReadingAi, "阅读 AI", "Reading AI"),
+        (NavAction::Drama, "小说转漫剧", "Novel to video"),
         (NavAction::Preferences, "阅读设置", "Reading"),
-        (NavAction::Manga, "漫画与画风", "Manga"),
         (NavAction::Models, "模型与连接", "Models"),
-        (NavAction::Settings, "离线与同步", "Offline & sync"),
+        (NavAction::Settings, "界面与同步", "Interface & sync"),
         (NavAction::Plugins, "插件", "Plugins"),
         (NavAction::About, "关于", "About"),
-    ] {
+    ];
+    let mut selected = None;
+    let item_width = nav_item_width(expansion).min(ui.available_width());
+    let (control_row, _) = ui.allocate_exact_size(
+        egui::vec2(item_width, NAV_ITEM_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let toggle_x = egui::lerp(
+        control_row.center().x..=control_row.right() - 18.0,
+        expansion,
+    );
+    let toggle_rect = egui::Rect::from_center_size(
+        egui::pos2(toggle_x, control_row.center().y),
+        egui::vec2(30.0, 30.0),
+    );
+    let expanded = expansion > 0.5;
+    let name = match (chinese, expanded) {
+        (true, true) => "收起导航栏",
+        (true, false) => "展开导航栏",
+        (false, true) => "Collapse navigation",
+        (false, false) => "Expand navigation",
+    };
+    let response = ui.interact(
+        toggle_rect,
+        ui.id().with("nav-toggle"),
+        egui::Sense::click(),
+    );
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+    let response = response.on_hover_text(name);
+    if response.clicked() {
+        *toggle = true;
+    }
+    if response.is_pointer_button_down_on() || response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(toggle_rect, tokens.radius_sm, palette.surface2);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            toggle_rect,
+            tokens.radius_sm,
+            egui::Stroke::new(1.0_f32, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let center = toggle_rect.center();
+    let stroke = egui::Stroke::new(1.4_f32, palette.muted);
+    ui.painter().rect_stroke(
+        egui::Rect::from_center_size(center, egui::vec2(16.0, 14.0)),
+        2,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().line_segment(
+        [
+            center + egui::vec2(-2.0, -6.0),
+            center + egui::vec2(-2.0, 6.0),
+        ],
+        stroke,
+    );
+    let (edge, point) = if expanded { (5.0, 1.0) } else { (1.0, 5.0) };
+    ui.painter().add(egui::Shape::line(
+        vec![
+            center + egui::vec2(edge, -3.0),
+            center + egui::vec2(point, 0.0),
+            center + egui::vec2(edge, 3.0),
+        ],
+        stroke,
+    ));
+    ui.add_space(tokens.space_xs);
+    let top = ui.cursor().min.y;
+    let left = ui.cursor().min.x;
+    let active_index = items
+        .iter()
+        .position(|(action, _, _)| *action == active)
+        .unwrap_or(0) as f32;
+    let indicator_y = ui.ctx().animate_value_with_time(
+        ui.id().with("nav-indicator"),
+        active_index * (NAV_ITEM_HEIGHT + ui.spacing().item_spacing.y),
+        tokens.motion_panel as f32,
+    );
+    for (action, zh, en) in items {
         let is_active = action == active;
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(168.0, 46.0), egui::Sense::click());
-        if is_active || response.hovered() {
-            ui.painter().rect_filled(
-                rect,
-                tokens.radius_md,
-                if is_active {
-                    palette.accent_weak
-                } else {
-                    palette.surface2
-                },
-            );
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(item_width, NAV_ITEM_HEIGHT),
+            egui::Sense::click(),
+        );
+        let label = if chinese { zh } else { en };
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                is_active,
+                label,
+            )
+        });
+        let hit_rect = rect.shrink2(egui::vec2(1.0, 0.0));
+        let hovered = response.hovered();
+        if hovered || response.is_pointer_button_down_on() {
+            ui.painter()
+                .rect_filled(hit_rect, tokens.radius_sm, palette.surface2);
         }
-        if is_active {
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 10.0), egui::vec2(3.0, 26.0)),
-                2,
-                palette.accent,
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                hit_rect,
+                tokens.radius_sm,
+                egui::Stroke::new(1.0_f32, palette.accent),
+                egui::StrokeKind::Inside,
             );
         }
         let color = if is_active {
             palette.accent
+        } else if hovered {
+            palette.ink
         } else {
             palette.muted
         };
-        let icon_center = rect.min + egui::vec2(25.0, 23.0);
-        ui.painter().circle_filled(
-            icon_center,
-            13.0,
-            if is_active {
-                palette.accent
-            } else {
-                palette.surface2
-            },
-        );
-        nav_icon(
-            ui,
-            action,
-            if is_active { palette.on_accent } else { color },
-            icon_center,
-        );
-        ui.painter().text(
-            rect.min + egui::vec2(50.0, 23.0),
-            egui::Align2::LEFT_CENTER,
-            if chinese { zh } else { en },
-            egui::FontId::proportional(14.0),
-            palette.ink,
-        );
-        if response.clicked() && !is_active {
+        let icon_center = egui::pos2(rect.left() + 26.0, rect.center().y);
+        nav_icon(ui.painter(), action, color, icon_center);
+        if expansion > 0.2 {
+            let painter = ui.painter().with_clip_rect(rect.shrink(2.0));
+            let opacity = ((expansion - 0.2) / 0.55).clamp(0.0, 1.0);
+            painter.text(
+                egui::pos2(rect.left() + 46.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(13.0),
+                color.gamma_multiply(opacity),
+            );
+        }
+        if response.clicked() {
             selected = Some(action);
         }
+        if expansion < 0.85 {
+            response.on_hover_text(label);
+        }
     }
+    ui.painter().rect_filled(
+        nav_indicator_rect(left, top + indicator_y),
+        2,
+        palette.accent,
+    );
     selected
 }
 
@@ -489,4 +585,113 @@ pub fn validation_page(ui: &mut Ui, night: bool) {
         );
     });
     ui.add_space(tokens.space_xl);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapsed_nav_fits_its_inner_width() {
+        assert_eq!(nav_item_width(0.0), 52.0);
+        assert_eq!(nav_item_width(1.0), 168.0);
+    }
+
+    #[test]
+    fn nav_indicator_stays_inside_its_row() {
+        let row = egui::Rect::from_min_size(
+            egui::pos2(10.0, 20.0),
+            egui::vec2(nav_item_width(1.0), NAV_ITEM_HEIGHT),
+        );
+        let indicator = nav_indicator_rect(row.min.x, row.min.y);
+        assert_eq!(indicator.height(), NAV_INDICATOR_HEIGHT);
+        assert!(indicator.left() > row.left());
+        assert!(indicator.right() < row.right());
+        assert!(indicator.top() > row.top());
+        assert!(indicator.bottom() < row.bottom());
+    }
+
+    #[test]
+    fn collapsed_rail_ai_and_video_use_the_same_icon_column() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(72.0, 460.0));
+        let render = |events| {
+            let mut selected = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        selected = nav_rail(
+                            ui,
+                            crate::theme::palette(false),
+                            Tokens::desktop(),
+                            NavAction::Library,
+                            0.0,
+                            false,
+                            &mut false,
+                        );
+                    });
+                },
+            );
+            selected
+        };
+        render(vec![]);
+        for (y, expected) in [(114.0, NavAction::ReadingAi), (156.0, NavAction::Drama)] {
+            let position = egui::pos2(34.0, y);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            render(vec![egui::Event::PointerMoved(position), button(true)]);
+            assert_eq!(render(vec![button(false)]), Some(expected));
+        }
+    }
+
+    #[test]
+    fn book_cards_have_stable_virtual_scroll_metrics() {
+        let metrics = BookCardMetrics::new(120.0);
+        assert_eq!(metrics.cover, egui::vec2(120.0, 180.0));
+        assert_eq!(metrics.height, 244.0);
+    }
+
+    #[test]
+    fn touch_tokens_scale_with_device_density() {
+        let normal = Tokens::android(1.0);
+        let dense = Tokens::android(2.0);
+        assert_eq!(normal.touch_min, 44.0);
+        assert_eq!(dense.touch_min, 88.0);
+        assert!(dense.motion_panel > Tokens::desktop().motion_panel);
+        assert!(dense.card_shadow_alpha < Tokens::desktop().card_shadow_alpha);
+    }
+
+    #[test]
+    fn validation_page_uses_the_shared_visual_language() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 720.0));
+        let mut shapes = 0;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| validation_page(ui, false));
+                shapes = ctx.graphics(|graphics| {
+                    graphics
+                        .get(egui::LayerId::background())
+                        .map_or(0, |paint| paint.next_idx().0)
+                });
+            },
+        );
+        assert!(
+            shapes > 20,
+            "expected composed validation UI, got {shapes} shapes"
+        );
+    }
 }

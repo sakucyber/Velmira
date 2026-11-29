@@ -8,6 +8,9 @@ use jpeg_decoder::{CodingProcess, Decoder as JpegDecoder, ImageInfo, PixelFormat
 
 mod cover;
 
+#[cfg(all(feature = "drama", not(target_os = "android")))]
+pub mod drama;
+
 pub use cover::{derive_cover, CoverVariants};
 
 pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;

@@ -19,29 +19,37 @@ pub(super) fn valid_workflow(graph: &Value) -> bool {
             node.get("class_type").and_then(Value::as_str).is_some()
                 && node.get("inputs").and_then(Value::as_object).is_some()
         })
-        && nodes.values().any(|node| contains_prompt(&node["inputs"]))
+        && nodes
+            .values()
+            .any(|node| node.get("inputs").is_some_and(contains_prompt))
 }
 
 fn contains_prompt(value: &Value) -> bool {
+    contains_token(value, "{{prompt}}")
+}
+
+fn contains_token(value: &Value, token: &str) -> bool {
     match value {
-        Value::String(text) => text.contains("{{prompt}}"),
-        Value::Object(fields) => fields.values().any(contains_prompt),
-        Value::Array(items) => items.iter().any(contains_prompt),
+        Value::String(text) => text.contains(token),
+        Value::Object(fields) => fields.values().any(|value| contains_token(value, token)),
+        Value::Array(items) => items.iter().any(|value| contains_token(value, token)),
         _ => false,
     }
 }
 
-fn insert_prompt(value: &mut Value, prompt: &str) {
+fn insert_prompt(value: &mut Value, prompt: &str, negative_prompt: &str) {
     match value {
-        Value::String(text) if text.contains("{{prompt}}") => {
-            *text = text.replace("{{prompt}}", prompt)
+        Value::String(text) => {
+            *text = text
+                .replace("{{prompt}}", prompt)
+                .replace("{{negative_prompt}}", negative_prompt);
         }
         Value::Object(fields) => fields
             .values_mut()
-            .for_each(|value| insert_prompt(value, prompt)),
+            .for_each(|value| insert_prompt(value, prompt, negative_prompt)),
         Value::Array(items) => items
             .iter_mut()
-            .for_each(|value| insert_prompt(value, prompt)),
+            .for_each(|value| insert_prompt(value, prompt, negative_prompt)),
         _ => {}
     }
 }
@@ -60,18 +68,28 @@ struct ImageFile {
     kind: String,
 }
 
+fn workflow_prompt(prompt: &str, negative_prompt: &str) -> String {
+    if negative_prompt.is_empty() {
+        prompt.to_owned()
+    } else {
+        format!("{prompt}\nAvoid: {negative_prompt}")
+    }
+}
+
 pub(crate) fn render(
     provider: &Provider,
     workflow: &Value,
     prompt: &str,
+    negative_prompt: &str,
     timeout: Duration,
 ) -> Result<Vec<u8>, Error> {
     let deadline = Instant::now() + timeout;
     let mut graph = workflow.clone();
+    let prompt = workflow_prompt(prompt, negative_prompt);
     if let Some(nodes) = graph.as_object_mut() {
         for node in nodes.values_mut() {
             if let Some(inputs) = node.get_mut("inputs") {
-                insert_prompt(inputs, prompt);
+                insert_prompt(inputs, &prompt, negative_prompt);
             }
         }
     }
@@ -165,5 +183,33 @@ fn request(
         Ok(response)
     } else {
         Err(Error::Network)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_prompt_is_always_present_in_the_main_prompt() {
+        assert_eq!(
+            workflow_prompt("A quiet lake", "blurry hands"),
+            "A quiet lake\nAvoid: blurry hands"
+        );
+        assert_eq!(workflow_prompt("A quiet lake", ""), "A quiet lake");
+        let native = json!({
+            "1":{"class_type":"CLIPTextEncode","inputs":{"text":"{{prompt}}"}},
+            "2":{"class_type":"CLIPTextEncode","inputs":{"text":"{{negative_prompt}}"}}
+        });
+        let mut inputs = native["1"]["inputs"].clone();
+        insert_prompt(
+            &mut inputs,
+            &workflow_prompt("A quiet lake", "blurry hands"),
+            "blurry hands",
+        );
+        assert_eq!(inputs["text"], "A quiet lake\nAvoid: blurry hands");
+        let mut inputs = native["2"]["inputs"].clone();
+        insert_prompt(&mut inputs, "A quiet lake", "blurry hands");
+        assert_eq!(inputs["text"], "blurry hands");
     }
 }

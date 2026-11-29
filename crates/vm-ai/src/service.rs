@@ -5,13 +5,15 @@ use serde_json::json;
 use zeroize::Zeroizing;
 
 use crate::{
+    drama::{DramaImage, DramaPlan},
+    manga::{CharacterPrompt, RenderOptions},
     pool::{
         self, Capability, Config, Defaults, Failure, FailureKind, ModelEntry, ModelPool,
         ModelProvider, Pool, Recovery, TaskBinding,
     },
     reading::{Action, Language, ReadingError},
     route::{RouteError, Strategy, Unavailable},
-    ChatCompletion, ComicPage, Error, Storyboard,
+    ChatCompletion, ComicPage, Error, ImageFormat, Storyboard,
 };
 
 pub struct Connection {
@@ -128,10 +130,30 @@ impl ComicService {
         source: &str,
         continuity: &str,
     ) -> Result<Storyboard, Error> {
+        self.storyboard_with_context(source, continuity, &[])
+    }
+
+    pub fn storyboard_with_context(
+        &self,
+        source: &str,
+        continuity: &str,
+        characters: &[CharacterPrompt],
+    ) -> Result<Storyboard, Error> {
+        RenderOptions {
+            characters: characters.to_vec(),
+            ..RenderOptions::default()
+        }
+        .validate()?;
         self.pool
             .call_with_pool("planner", Capability::Chat, |provider, model, remaining| {
                 provider
-                    .storyboard_with_usage(source, continuity, &model.model_name, remaining)
+                    .storyboard_with_usage(
+                        source,
+                        continuity,
+                        characters,
+                        &model.model_name,
+                        remaining,
+                    )
                     .map_err(|error| classify(error, false))
             })
             .map(|reply| reply.outcome)
@@ -212,6 +234,22 @@ impl ComicService {
         layout: crate::manga::Layout,
         style: &str,
     ) -> Result<ComicPage, Error> {
+        self.render_page(
+            board,
+            &RenderOptions {
+                layout,
+                style: style.chars().take(400).collect(),
+                ..RenderOptions::default()
+            },
+        )
+    }
+
+    pub fn render_page(
+        &self,
+        board: &Storyboard,
+        options: &RenderOptions,
+    ) -> Result<ComicPage, Error> {
+        options.validate()?;
         self.pool
             .call_with_pool(
                 "manga_image",
@@ -222,9 +260,36 @@ impl ComicService {
                             board.clone(),
                             &model.model_name,
                             remaining,
-                            layout,
-                            style,
+                            options,
                             model.workflow.as_ref(),
+                        )
+                        .map_err(|error| classify(error, true))
+                },
+            )
+            .map(|reply| reply.outcome)
+            .map_err(routing_error)
+    }
+
+    pub fn render_drama_scene(
+        &self,
+        plan: &DramaPlan,
+        index: usize,
+        style: &str,
+    ) -> Result<DramaImage, Error> {
+        let prompt = plan.image_prompt(index, style)?;
+        self.pool
+            .call_with_pool(
+                "manga_image",
+                Capability::ImageGeneration,
+                |provider, model, remaining| {
+                    provider
+                        .generate_image(
+                            &prompt,
+                            "",
+                            &model.model_name,
+                            remaining,
+                            model.workflow.as_ref(),
+                            ImageFormat::Vertical,
                         )
                         .map_err(|error| classify(error, true))
                 },
@@ -349,9 +414,11 @@ fn classify(error: Error, image: bool) -> Failure<Error> {
         Error::Status(code) if *code >= 500 => (Kind::Server, next),
         Error::Timeout => (Kind::Timeout, next),
         Error::Network => (Kind::Connect, next),
-        Error::Response | Error::ResponseTooLarge | Error::Storyboard | Error::Image => {
-            (Kind::InvalidResponse, next)
-        }
+        Error::Response
+        | Error::ResponseTooLarge
+        | Error::Storyboard
+        | Error::DramaPlan
+        | Error::Image => (Kind::InvalidResponse, next),
         _ => (Kind::InvalidRequest, Recovery::Stop),
     };
     Failure {
@@ -369,5 +436,157 @@ fn routing_error(error: RouteError<Error>) -> Error {
             reason: Unavailable::Deadline,
         } => Error::Timeout,
         other => Error::Pool(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    #[test]
+    fn rate_limited_text_connection_falls_back_and_does_not_receive_an_image_request() {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoints = [first.local_addr().unwrap(), second.local_addr().unwrap()];
+        let first_worker = thread::spawn(move || {
+            serve(
+                &first,
+                "/v1/chat/completions",
+                "429 Too Many Requests",
+                "{}",
+                "Retry-After: 120\r\n",
+            );
+        });
+        let second_worker = thread::spawn(move || {
+            let storyboard = serde_json::json!({"panels":[
+                {"visual":"A woman opens a red door","source_quote":"她推开门"},
+                {"visual":"The snow falls outside","source_quote":"外面下雪"}
+            ]});
+            let response =
+                serde_json::json!({"choices":[{"message":{"content":storyboard.to_string()}}]});
+            serve(
+                &second,
+                "/v1/chat/completions",
+                "200 OK",
+                &response.to_string(),
+                "",
+            );
+            let image = include_bytes!("../../vm-media/tests/fixtures/page.jpg");
+            use base64::Engine as _;
+            let body = serde_json::json!({"data":[{"b64_json":base64::engine::general_purpose::STANDARD.encode(image)}]});
+            serve(
+                &second,
+                "/v1/images/generations",
+                "200 OK",
+                &body.to_string(),
+                "",
+            );
+        });
+        let service = ComicService::new(
+            endpoints
+                .into_iter()
+                .enumerate()
+                .map(|(index, endpoint)| Connection {
+                    endpoint: format!("http://{endpoint}/v1"),
+                    key: String::new(),
+                    text_model: "text".into(),
+                    image_model: if index == 0 {
+                        String::new()
+                    } else {
+                        "image".into()
+                    },
+                    rpm: 20,
+                    concurrency: 1,
+                })
+                .collect(),
+            Strategy::Ordered,
+        )
+        .unwrap();
+        let board = service.storyboard("她推开门，外面下雪。").unwrap();
+        assert_eq!(board.panels.len(), 2);
+        let page = service.render(&board).unwrap();
+        assert_eq!(page.storyboard, board);
+        first_worker.join().unwrap();
+        second_worker.join().unwrap();
+    }
+
+    #[test]
+    fn reading_pool_reports_the_model_that_responded_after_failover() {
+        let rejected = TcpListener::bind("127.0.0.1:0").unwrap();
+        let accepted = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoints = [
+            rejected.local_addr().unwrap(),
+            accepted.local_addr().unwrap(),
+        ];
+        let first = thread::spawn(move || {
+            serve(
+                &rejected,
+                "/v1/chat/completions",
+                "401 Unauthorized",
+                "{}",
+                "",
+            )
+        });
+        let second = thread::spawn(move || {
+            serve(
+                &accepted,
+                "/v1/chat/completions",
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"A short reply."}}]}"#,
+                "",
+            )
+        });
+        let connections = endpoints
+            .into_iter()
+            .enumerate()
+            .map(|(index, addr)| Connection {
+                endpoint: format!("http://{addr}/v1"),
+                key: String::new(),
+                text_model: format!("reader-{}", index + 1),
+                image_model: String::new(),
+                rpm: 0,
+                concurrency: 1,
+            })
+            .collect();
+        let service = ComicService::new(connections, Strategy::Ordered).unwrap();
+        let reply = service
+            .read_excerpt(Action::Explain, Language::English, "An excerpt.")
+            .unwrap();
+        assert_eq!(reply, ("reader-2".into(), "A short reply.".into()));
+        first.join().unwrap();
+        second.join().unwrap();
+    }
+
+    fn serve(listener: &TcpListener, route: &str, status: &str, body: &str, headers: &str) {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), format!("POST {route} HTTP/1.1"));
+        let mut length = 0;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+        }
+        let mut input = vec![0; length];
+        reader.read_exact(&mut input).unwrap();
+        let _: serde_json::Value = serde_json::from_slice(&input).unwrap();
+        write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n{headers}\r\n{body}", body.len()).unwrap();
     }
 }

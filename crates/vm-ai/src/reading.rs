@@ -317,3 +317,129 @@ impl Provider {
         Ok((result.to_owned(), response.usage))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    const WAV: &[u8] = b"RIFF\x26\x00\x00\x00WAVEfmt \
+        \x10\x00\x00\x00\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00\x02\x00\x10\x00\
+        data\x02\x00\x00\x00\x01\x00";
+
+    #[test]
+    fn requests_speech_for_the_explicit_excerpt_and_preserves_valid_wav() {
+        let response = speech_reply(WAV.len(), WAV).unwrap();
+        assert_eq!(response, WAV);
+    }
+
+    #[test]
+    fn rejects_invalid_or_oversized_speech_responses() {
+        assert!(matches!(
+            speech_reply(7, b"not WAV"),
+            Err(ReadingError::SpeechFormat)
+        ));
+        assert!(matches!(
+            speech_reply(MAX_SPEECH_BYTES + 1, b""),
+            Err(ReadingError::Provider(Error::ResponseTooLarge))
+        ));
+
+        assert!(verify_wav(&WAV[..WAV.len() - 1]).is_none());
+        let mut bad_alignment = WAV.to_vec();
+        bad_alignment[32] = 1;
+        assert!(verify_wav(&bad_alignment).is_none());
+    }
+
+    #[test]
+    fn accepts_padded_metadata_chunks() {
+        let mut wav = WAV.to_vec();
+        wav.extend_from_slice(b"JUNK\x01\x00\x00\x00a\x00");
+        let size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&size.to_le_bytes());
+        assert!(verify_wav(&wav).is_some());
+    }
+
+    fn speech_reply(length: usize, body: &'static [u8]) -> Result<Vec<u8>, ReadingError> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), "POST /v1/audio/speech HTTP/1.1");
+            let mut request_length = None;
+            let mut auth = false;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.trim_end().split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        request_length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                    if name.eq_ignore_ascii_case("authorization") {
+                        auth = value.trim() == "Bearer test-key";
+                    }
+                }
+            }
+            assert!(auth);
+            let mut request = vec![0; request_length.unwrap()];
+            reader.read_exact(&mut request).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&request).unwrap(),
+                json!({
+                    "model": "speech-model",
+                    "voice": "test-voice",
+                    "input": "她推开门。",
+                    "response_format": "wav",
+                })
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        });
+        let result = synthesize_speech(
+            &endpoint,
+            "test-key".into(),
+            "speech-model",
+            "test-voice",
+            "  她推开门。  ",
+            Duration::from_secs(3),
+        );
+        worker.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn brave_source_list_preserves_attribution_and_ignores_invalid_links() {
+        let response = serde_json::from_value(json!({
+            "web": {"results": [
+                {"title": "Skip local files", "url": "file:///tmp/index.html"},
+                {"title": "Skip embedded credentials", "url": "https://user@example.com"},
+                {"title": "Example source", "url": "https://example.com/article", "description": "Text"}
+            ]}
+        })).unwrap();
+        let sources = search_sources(response);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].title, "Example source");
+        assert_eq!(sources[0].url.as_str(), "https://example.com/article");
+        assert_eq!(sources[0].description, "Text");
+        assert!(matches!(
+            search_brave("   ", "test"),
+            Err(ReadingError::SearchInput)
+        ));
+    }
+}

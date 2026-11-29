@@ -23,6 +23,10 @@ use crate::theme;
 
 const MAX_CHAPTERS: u32 = Plan::MAX_CHAPTERS;
 
+pub fn project_folder(data: &Path, book_id: &str) -> PathBuf {
+    data.join("automatic-manga").join(book_id)
+}
+
 struct Book {
     id: String,
     title: String,
@@ -30,6 +34,7 @@ struct Book {
     first: u32,
     last: u32,
     pages: u8,
+    negative_prompt: String,
 }
 
 enum Work {
@@ -121,6 +126,7 @@ impl AutomaticManga {
             first,
             last: first.saturating_add(2).min(chapters - 1),
             pages: 1,
+            negative_prompt: String::new(),
         });
         self.confirm_reset = false;
         self.state = State::default();
@@ -191,6 +197,9 @@ impl AutomaticManga {
             if !plan.style.is_empty() {
                 ui.label(RichText::new(&plan.style).color(p.muted));
             }
+            if !plan.negative_prompt.is_empty() {
+                ui.label(RichText::new(format!("排除：{}", plan.negative_prompt)).color(p.muted));
+            }
         } else {
             ui.add_enabled_ui(self.task.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -230,6 +239,13 @@ impl AutomaticManga {
                     "将生成 {} 页，沿用漫画与画风设置。",
                     (book.last - book.first + 1) * u32::from(book.pages)
                 ));
+                ui.label("负面提示词（可选）");
+                ui.add(
+                    egui::TextEdit::multiline(&mut book.negative_prompt)
+                        .char_limit(600)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                );
             });
         }
         if let Some(progress) = self.state.progress {
@@ -297,6 +313,7 @@ impl AutomaticManga {
                     last: book.last,
                     layout,
                     style: style.to_owned(),
+                    negative_prompt: book.negative_prompt.clone(),
                     pages_per_chapter: book.pages,
                 });
                 match service().and_then(|service| {
@@ -342,7 +359,7 @@ impl AutomaticManga {
         };
         let book_id = book.id.clone();
         let data = self.data.clone();
-        let folder = data.join("automatic-manga").join(&book_id);
+        let folder = project_folder(&data, &book_id);
         let pause = Arc::new(AtomicBool::new(false));
         let worker_pause = Arc::clone(&pause);
         let generation = matches!(work, Work::Generate { .. });
@@ -516,7 +533,7 @@ fn process(
     }
 }
 
-fn load_plan(folder: &Path) -> Result<Option<Plan>, String> {
+pub fn load_plan(folder: &Path) -> Result<Option<Plan>, String> {
     let file = match File::open(folder.join("plan.json")) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -534,7 +551,7 @@ fn load_plan(folder: &Path) -> Result<Option<Plan>, String> {
         .map_err(|error| error.to_string())
 }
 
-fn save_plan(folder: &Path, plan: &Plan) -> Result<(), String> {
+pub fn save_plan(folder: &Path, plan: &Plan) -> Result<(), String> {
     std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     let mut temp = tempfile::NamedTempFile::new_in(folder).map_err(|error| error.to_string())?;
     serde_json::to_writer(temp.as_file_mut(), plan).map_err(|error| error.to_string())?;

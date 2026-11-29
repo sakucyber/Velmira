@@ -9,6 +9,7 @@ rust-version.workspace = true
 crossbeam-channel = "0.5"
 directories = "6"
 eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+flate2 = "1"
 qrcode = { version = "0.14", default-features = false }
 rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal", "async-std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -18,12 +19,15 @@ tempfile = "3"
 vm-ai = { path = "../../crates/vm-ai" }
 vm-core = { path = "../../crates/vm-core" }
 vm-format = { path = "../../crates/vm-format" }
-vm-media = { path = "../../crates/vm-media" }
+vm-media = { path = "../../crates/vm-media", features = ["drama"] }
 vm-store = { path = "../../crates/vm-store" }
 vm-sync = { path = "../../crates/vm-sync" }
 vm-text = { path = "../../crates/vm-text" }
 vm-update = { path = "../../crates/vm-update" }
 zeroize = "1"
+
+[build-dependencies]
+flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Foundation", "Win32_System_Console", "Win32_Security_Cryptography"] }

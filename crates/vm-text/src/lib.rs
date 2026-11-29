@@ -8,7 +8,10 @@ use cosmic_text::{
     fontdb, Align, Attrs, AttrsList, Buffer, BufferLine, Family, FontSystem, LineEnding, LineIter,
     Metrics, PhysicalGlyph, Shaping, SwashCache, SwashContent, SwashImage,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use thiserror::Error;
 pub use vm_core::Loc;
 
@@ -379,18 +382,32 @@ impl Paginator {
     pub fn new_with_font_data(data: Option<Vec<u8>>) -> Self {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
-        Self::from_font_db(db, data)
+        Self::from_font_db(
+            db,
+            data.map(|bytes| fontdb::Source::Binary(Arc::new(bytes))),
+        )
     }
 
     /// Use only provided font bytes. This avoids system font discovery on a
     /// platform that already manages font assets, or for reproducible layout.
     pub fn from_font_data(data: Vec<u8>) -> Self {
-        Self::from_font_db(fontdb::Database::new(), Some(data))
+        Self::from_font_db(
+            fontdb::Database::new(),
+            Some(fontdb::Source::Binary(Arc::new(data))),
+        )
     }
 
-    fn from_font_db(mut db: fontdb::Database, data: Option<Vec<u8>>) -> Self {
-        let embedded = data.and_then(|bytes| {
-            let ids = db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(bytes)));
+    /// Use the caller's static embedded font without allocating a second copy.
+    pub fn from_static_font_data(data: &'static [u8]) -> Self {
+        Self::from_font_db(
+            fontdb::Database::new(),
+            Some(fontdb::Source::Binary(Arc::new(data))),
+        )
+    }
+
+    fn from_font_db(mut db: fontdb::Database, data: Option<fontdb::Source>) -> Self {
+        let embedded = data.and_then(|source| {
+            let ids = db.load_font_source(source);
             ids.first()
                 .and_then(|id| db.face(*id))
                 .and_then(|face| face.families.first())

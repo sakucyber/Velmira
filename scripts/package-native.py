@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MAC_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 WINDOWS_TARGETS = {
     "x86_64-pc-windows-msvc": ("windows-amd64-portable", 0x8664, 0x20B),
+    "x86_64-pc-windows-gnu": ("windows-amd64-gnu-portable", 0x8664, 0x20B),
     "i686-pc-windows-msvc": ("windows-386", 0x014C, 0x10B),
     "aarch64-pc-windows-msvc": ("windows-arm64", 0xAA64, 0x20B),
 }
@@ -41,6 +42,7 @@ LINUX_DISTRO_ARCHES = {
 APP_NAME = "velmira-native"
 APP_URL = "https://github.com/sakucyber/Velmira"
 APP_DESCRIPTION = "Local-first desktop reader for TXT, EPUB and CBZ"
+MAX_WINDOWS_PORTABLE_BYTES = 100_000_000
 
 
 def require(condition: bool, message: str) -> None:
@@ -80,6 +82,7 @@ def verify_binary(binary: Path, target: str) -> None:
                 and struct.unpack_from("<H", pe, 24)[0] == expected_kind,
                 f"PE architecture does not match {target}: {binary}",
             )
+            verify_windows_size(binary)
         else:
             _, expected_machine, elf_class, header_size = LINUX_TARGETS[target]
             require(
@@ -88,6 +91,15 @@ def verify_binary(binary: Path, target: str) -> None:
                 and struct.unpack_from("<H", header, 18)[0] == expected_machine,
                 f"ELF architecture does not match {target}: {binary}",
             )
+
+
+def verify_windows_size(path: Path, size: int | None = None) -> None:
+    if size is None:
+        size = path.stat().st_size
+    require(
+        size <= MAX_WINDOWS_PORTABLE_BYTES,
+        f"Windows release exceeds {MAX_WINDOWS_PORTABLE_BYTES:,} bytes: {path} ({size:,} bytes)",
+    )
 
 
 def add_dependency_licenses(directory: Path, targets: tuple[str, ...]) -> None:
@@ -160,12 +172,14 @@ def write_archive(directory: Path, archive: Path, executable: Path, target: str)
     if target == MAC_UNIVERSAL:
         run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", directory, archive)
     elif target in WINDOWS_TARGETS:
+        files = sorted(path for path in directory.rglob("*") if path.is_file())
+        verify_windows_size(directory, sum(path.stat().st_size for path in files))
         with zipfile.ZipFile(
             archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False
         ) as output:
-            for path in sorted(directory.rglob("*")):
-                if path.is_file():
-                    output.write(path, path.relative_to(directory.parent))
+            for path in files:
+                output.write(path, path.relative_to(directory.parent))
+        verify_windows_size(archive)
     else:
         with tarfile.open(archive, "w:gz") as output:
             output.add(directory, arcname=directory.name)
@@ -364,6 +378,8 @@ def package(target: str, build_dir: Path, output_dir: Path, distributions: bool)
         font_license = directory / "licenses" / "VelmiraCJK-OFL.txt"
         font_license.parent.mkdir(exist_ok=True)
         shutil.copy2(ROOT / "apps" / "desktop" / "assets" / "OFL.txt", font_license)
+        if target in WINDOWS_TARGETS:
+            (directory / "portable.txt").touch()
         (directory / "START-HERE.txt").write_text(
             f"Velmira Native {version}\n\n{instructions}\n\n"
             "打开后点击「导入书籍」，或把 TXT、EPUB、CBZ 拖入窗口。\n"

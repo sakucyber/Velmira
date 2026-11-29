@@ -6,7 +6,7 @@ use vm_core::{Chapter, Loc};
 
 use crate::{
     service::{ChatRequest, ComicService},
-    Error,
+    unfence_json, Error,
 };
 
 const CHUNK: usize = 8500;
@@ -37,7 +37,7 @@ struct Character {
     evidence: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct CharacterEvidence {
     pub name: String,
     pub aliases: Vec<String>,
@@ -203,13 +203,8 @@ fn validate(
     chapter: u32,
     source: &Excerpt,
 ) -> Result<(Extraction, Vec<CharacterEvidence>), Error> {
-    let text = raw.trim();
-    let json = text
-        .strip_prefix("```json")
-        .or_else(|| text.strip_prefix("```"))
-        .and_then(|value| value.trim_end().strip_suffix("```"))
-        .unwrap_or(text);
-    let result: Extraction = serde_json::from_str(json).map_err(|_| Error::Response)?;
+    let result: Extraction =
+        serde_json::from_str(unfence_json(raw)).map_err(|_| Error::Response)?;
     let bounded =
         |text: &str, max| !text.trim().is_empty() && text.chars().take(max + 1).count() <= max;
     if !bounded(&result.summary, 1500)
@@ -246,14 +241,51 @@ fn validate(
     Ok((result, cast))
 }
 
-pub fn run(
+pub fn load_cached(
     database: &Path,
     book_id: &str,
     index: u32,
     chapter: &Chapter,
     service: &ComicService,
-    use_cache: bool,
-) -> Result<ChapterAnalysis, String> {
+) -> Result<Option<ChapterAnalysis>, String> {
+    let fingerprint = fingerprint(chapter, service)?;
+    if !database.is_file() {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(io_error)?;
+    db.busy_timeout(Duration::from_secs(3)).map_err(io_error)?;
+    let table: Option<String> = db
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='chapter_analysis'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io_error)?;
+    if table.is_none() {
+        return Ok(None);
+    }
+    let saved: Option<String> = db
+        .query_row(
+            "SELECT result FROM chapter_analysis
+             WHERE book_id=?1 AND chapter=?2 AND fingerprint=?3
+               AND created_at >= unixepoch()-?4",
+            params![book_id, index, fingerprint, MAX_AGE_SECONDS],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io_error)?;
+    saved
+        .map(|value| {
+            let mut analysis: ChapterAnalysis = serde_json::from_str(&value).map_err(io_error)?;
+            analysis.cached = true;
+            Ok(analysis)
+        })
+        .transpose()
+}
+
+fn fingerprint(chapter: &Chapter, service: &ComicService) -> Result<String, String> {
     let chunks = excerpts(chapter).map_err(|error| error.to_string())?;
     let task = if service.pool().has_task("book_analysis") {
         "book_analysis"
@@ -283,7 +315,26 @@ pub fn run(
             }
         }
     }
-    let fingerprint = hash.finalize().to_hex().to_string();
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+pub fn run(
+    database: &Path,
+    book_id: &str,
+    index: u32,
+    chapter: &Chapter,
+    service: &ComicService,
+    use_cache: bool,
+) -> Result<ChapterAnalysis, String> {
+    let chunks = excerpts(chapter).map_err(|error| error.to_string())?;
+    let fingerprint = fingerprint(chapter, service)?;
+    let task = if service.pool().has_task("book_analysis") {
+        "book_analysis"
+    } else if service.pool().has_task("planner") {
+        "planner"
+    } else {
+        "summary"
+    };
     let db = Connection::open(database).map_err(io_error)?;
     db.busy_timeout(Duration::from_secs(3)).map_err(io_error)?;
     db.execute_batch(
@@ -360,4 +411,104 @@ pub fn run(
 
 fn io_error(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_import_requires_the_current_chapter_and_model_fingerprint() {
+        use crate::{route::Strategy, service::Connection};
+        use rusqlite::Connection as SqliteConnection;
+        let service = ComicService::new(
+            vec![Connection {
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                key: String::new(),
+                text_model: "text-model".into(),
+                image_model: String::new(),
+                rpm: 0,
+                concurrency: 1,
+            }],
+            Strategy::Ordered,
+        )
+        .unwrap();
+        let chapter = Chapter {
+            title: "Current chapter".into(),
+            paragraphs: vec!["林夏推开门。".into()],
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("analysis.sqlite3");
+        let db = SqliteConnection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE chapter_analysis (
+                book_id TEXT NOT NULL, chapter INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+                result TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                PRIMARY KEY(book_id, chapter))",
+        )
+        .unwrap();
+        let result = serde_json::json!({
+            "summary":"开门", "continuity":"", "characters":[], "cached":false
+        })
+        .to_string();
+        db.execute(
+            "INSERT INTO chapter_analysis(book_id,chapter,fingerprint,result) VALUES (?1,0,'stale',?2)",
+            params!["book", result],
+        )
+        .unwrap();
+        assert!(load_cached(&path, "book", 0, &chapter, &service)
+            .unwrap()
+            .is_none());
+        let current = fingerprint(&chapter, &service).unwrap();
+        db.execute(
+            "UPDATE chapter_analysis SET fingerprint=?1 WHERE book_id='book' AND chapter=0",
+            [current],
+        )
+        .unwrap();
+        assert!(load_cached(&path, "book", 0, &chapter, &service)
+            .unwrap()
+            .is_some());
+        let changed = Chapter {
+            title: "Current chapter".into(),
+            paragraphs: vec!["林夏推开门。外面下雪。".into()],
+        };
+        assert!(load_cached(&path, "book", 0, &changed, &service)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn validates_unicode_evidence_from_late_chunks() {
+        let chapter = Chapter {
+            title: "Example".into(),
+            paragraphs: vec![
+                "潮".repeat(CHUNK + 2) + "青衣女子",
+                "".into(),
+                "城门关闭".into(),
+            ],
+        };
+        let items = excerpts(&chapter).unwrap();
+        let result = serde_json::json!({
+            "summary":"城门关闭", "continuity":"女子仍在门外",
+            "characters":[{"name":"女子","aliases":[],"description":"身着青衣","evidence":"青衣女子"}]
+        });
+        let (_, people) = validate(&result.to_string(), 4, &items[1]).unwrap();
+        assert_eq!(
+            people[0].loc,
+            Loc {
+                chapter: 4,
+                para: 0,
+                off: CHUNK as u32 + 2
+            }
+        );
+        assert_eq!(
+            items[1].locate(4, "城门关闭"),
+            Some(Loc {
+                chapter: 4,
+                para: 2,
+                off: 0
+            })
+        );
+        assert!(validate(&result.to_string(), 4, &items[0]).is_err());
+    }
 }

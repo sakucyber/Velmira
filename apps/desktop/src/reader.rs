@@ -151,6 +151,14 @@ enum Theme {
 }
 
 impl Theme {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Paper => "paper",
+            Self::White => "light",
+            Self::Night => "dark",
+        }
+    }
+
     fn colors(self) -> (Color32, Color32) {
         match self {
             Self::Paper => (
@@ -220,6 +228,8 @@ pub struct Reader {
     running: Option<(u64, Request, Theme, f32)>,
     next_id: u64,
     screen: Option<PageGeometry>,
+    viewport_size: Option<egui::Vec2>,
+    resize_deadline: Option<f64>,
     render_scale: f32,
     layout_dirty: bool,
     layout_worker_failed: bool,
@@ -228,6 +238,9 @@ pub struct Reader {
     page: usize,
     page_count: usize,
     theme: Option<Theme>,
+    follow_theme: Option<Theme>,
+    #[cfg(not(target_os = "android"))]
+    theme_changed: bool,
     font_px: f32,
     missing_glyphs: usize,
     unsaved: Option<Loc>,
@@ -275,6 +288,8 @@ impl Reader {
             running: None,
             next_id: 0,
             screen: None,
+            viewport_size: None,
+            resize_deadline: None,
             render_scale: 1.0,
             layout_dirty: true,
             layout_worker_failed: false,
@@ -283,6 +298,9 @@ impl Reader {
             page: 0,
             page_count: 0,
             theme: None,
+            follow_theme: None,
+            #[cfg(not(target_os = "android"))]
+            theme_changed: false,
             font_px: DEFAULT_FONT_SIZE,
             missing_glyphs: 0,
             unsaved: None,
@@ -347,7 +365,18 @@ impl Reader {
 
     fn effective_theme(&self, night: bool) -> Theme {
         self.theme
+            .or(self.follow_theme)
             .unwrap_or(if night { Theme::Night } else { Theme::Paper })
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn set_follow_theme(&mut self, theme: &str) {
+        self.follow_theme = match theme {
+            "paper" => Some(Theme::Paper),
+            "light" => Some(Theme::White),
+            "dark" => Some(Theme::Night),
+            _ => None,
+        };
     }
 
     pub fn selection_anchor(&self) -> Option<egui::Rect> {
@@ -426,12 +455,16 @@ impl Reader {
     }
 
     pub fn preferences(&self) -> (f32, Option<&'static str>) {
-        let theme = self.theme.map(|theme| match theme {
-            Theme::Paper => "paper",
-            Theme::White => "light",
-            Theme::Night => "dark",
-        });
+        let theme = self.theme.map(Theme::name);
         (self.font_px, theme)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn take_theme_change(&mut self) -> Option<Option<&'static str>> {
+        self.theme_changed.then(|| {
+            self.theme_changed = false;
+            self.theme.map(Theme::name)
+        })
     }
 
     pub fn apply_preferences(&mut self, font: f32, theme: Option<&str>) {
@@ -454,6 +487,21 @@ impl Reader {
 
     pub fn navigation_has_focus(&self, ctx: &egui::Context) -> bool {
         self.is_open() && ctx.memory(|memory| memory.has_focus(page_surface_id()))
+    }
+
+    fn observe_viewport(&mut self, size: egui::Vec2, now: f64) -> bool {
+        if self.viewport_size != Some(size) {
+            self.viewport_size = Some(size);
+            self.resize_deadline = self.screen.is_some().then_some(now + 0.12);
+        }
+        match self.resize_deadline {
+            Some(deadline) if now < deadline => true,
+            Some(_) => {
+                self.resize_deadline = None;
+                false
+            }
+            None => false,
+        }
     }
 
     pub fn highlight_search(&mut self, loc: Loc, query: &str) {
@@ -676,6 +724,7 @@ impl Reader {
         self.unsaved = None;
         self.page_count = 0;
         self.layout_dirty = true;
+        self.resize_deadline = None;
         self.layout_worker_failed = false;
         self.first_page = true;
         self.missing_glyphs = 0;
@@ -945,6 +994,7 @@ impl Reader {
         let p = crate::theme::palette(night);
         let chapter_count = book.summary.chapter_count.max(1);
         let current_chapter = book.chapter;
+        let current_loc = book.loc;
         #[cfg(not(target_os = "android"))]
         ui.horizontal_wrapped(|ui| {
             ui.add(
@@ -1005,7 +1055,7 @@ impl Reader {
                     if changed || reset {
                         self.layout_dirty = true;
                     }
-                    egui::ComboBox::from_id_salt("reader-theme")
+                    let theme_response = egui::ComboBox::from_id_salt("reader-theme")
                         .selected_text(match self.theme {
                             None => tr("跟随应用", "Follow app"),
                             Some(Theme::Paper) => tr("纸色", "Paper"),
@@ -1034,6 +1084,9 @@ impl Reader {
                                 tr("深色", "Dark"),
                             );
                         });
+                    if theme_response.response.changed() {
+                        self.theme_changed = true;
+                    }
                 });
             });
         }
@@ -1044,6 +1097,14 @@ impl Reader {
             ));
         }
         let available = ui.available_size().max(egui::Vec2::ZERO);
+        let now = ui.input(|input| input.time);
+        let resizing = resizing || self.observe_viewport(available, now);
+        if resizing {
+            if let Some(deadline) = self.resize_deadline {
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs_f64((deadline - now).max(0.0)));
+            }
+        }
         let margin = if mobile {
             egui::vec2((available.x * 0.05).clamp(16.0, 28.0), 13.0)
         } else {
@@ -1070,7 +1131,7 @@ impl Reader {
             && self.chapter_request.is_none()
         {
             self.pending = Some(Request {
-                position: Flip::Keep(book.loc),
+                position: Flip::Keep(current_loc),
                 persist_page_start: false,
                 turn: 0,
             });
@@ -1655,5 +1716,337 @@ fn keyboard_navigation(input: &egui::InputState) -> Option<Navigation> {
         Some(Navigation::Page(if input.modifiers.shift { -1 } else { 1 }))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossbeam_channel::bounded;
+    use vm_core::BookFormat;
+
+    #[test]
+    fn long_press_selects_and_short_swipe_leaves_selection_inactive() {
+        let ctx = egui::Context::default();
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 500.0));
+        let mut gesture = SelectionGesture::default();
+        let begin = egui::pos2(40.0, 71.0);
+        let end = egui::pos2(210.0, 91.0);
+        let mut frame = |time, events| {
+            let mut selected = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    selected = ctx.input(|input| gesture.update(input, area, true));
+                },
+            );
+            selected
+        };
+        assert_eq!(frame(0.0, vec![button(begin, true)]), None);
+        assert_eq!(frame(0.10, vec![egui::Event::PointerMoved(end)]), None);
+        assert_eq!(frame(0.50, vec![button(end, false)]), None);
+        assert_eq!(frame(1.0, vec![button(begin, true)]), None);
+        assert_eq!(frame(1.40, vec![]), Some((begin, begin)));
+        assert_eq!(
+            frame(1.55, vec![egui::Event::PointerMoved(end)]),
+            Some((begin, end))
+        );
+        assert_eq!(
+            frame(1.6, vec![button(end, false), egui::Event::PointerGone]),
+            Some((begin, end))
+        );
+        let (start, finish) = initial_selection(
+            "雪夜 Velmira",
+            Loc {
+                off: 5,
+                ..Loc::default()
+            },
+        );
+        assert_eq!((start.off, finish.off), (3, 10));
+    }
+
+    #[test]
+    fn theme_selection_reports_one_explicit_change() {
+        let mut reader = reader();
+        reader.theme = Some(Theme::Night);
+        reader.theme_changed = true;
+        assert_eq!(reader.take_theme_change(), Some(Some("dark")));
+        assert_eq!(reader.take_theme_change(), None);
+        reader.theme = None;
+        reader.theme_changed = true;
+        assert_eq!(reader.take_theme_change(), Some(None));
+    }
+
+    #[test]
+    fn viewport_resize_waits_for_a_stable_size() {
+        let mut reader = reader();
+        reader.screen = Some(PageGeometry::new(egui::vec2(700.0, 500.0), 19.0, 1.0));
+        reader.viewport_size = Some(egui::vec2(800.0, 600.0));
+        let original = reader.screen;
+        assert!(reader.observe_viewport(egui::vec2(1000.0, 700.0), 1.0));
+        assert!(reader.observe_viewport(egui::vec2(1000.0, 700.0), 1.05));
+        assert!(reader.screen == original);
+        assert!(!reader.observe_viewport(egui::vec2(1000.0, 700.0), 1.13));
+        assert!(reader.screen == original);
+    }
+
+    #[test]
+    fn mobile_center_tap_opens_tools_without_flipping() {
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 700.0));
+        assert_eq!(tap_navigation(viewport, 180.0, true), Navigation::Tools);
+        assert_eq!(tap_navigation(viewport, 40.0, true), Navigation::Page(-1));
+        assert_eq!(tap_navigation(viewport, 320.0, true), Navigation::Page(1));
+    }
+
+    fn reader() -> Reader {
+        let (send, _) = bounded(2);
+        let (_, receive) = bounded(2);
+        let mut reader = Reader::new(LayoutWorker { send, receive });
+        reader.open(
+            BookSummary {
+                id: "book".into(),
+                title: "Sample book".into(),
+                chapter_count: 3,
+                progress: None,
+                format: BookFormat::Txt,
+            },
+            vec!["First".into(), "Second".into(), "Third".into()],
+            1,
+            Chapter {
+                title: "Second".into(),
+                paragraphs: vec!["A readable sentence.".into()],
+            },
+        );
+        reader.pending = None;
+        reader.layout_dirty = false;
+        reader.page_count = 3;
+        reader.page = 1;
+        reader
+    }
+
+    fn frame(
+        reader: &mut Reader,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Option<(u32, bool)> {
+        let mut step = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    step = reader.show(ui, true, false, false, true);
+                });
+            },
+        );
+        step
+    }
+
+    fn press(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn copy_and_search_preserve_unicode_scalar_offsets_across_paragraphs() {
+        let mut reader = reader();
+        reader.book.as_mut().unwrap().paragraphs = vec!["甲🌕Écho".into(), "第二段".into()].into();
+        let start = Loc {
+            chapter: 1,
+            para: 0,
+            off: 1,
+        };
+        let end = Loc {
+            chapter: 1,
+            para: 1,
+            off: 2,
+        };
+        reader.selection = Some((end, start));
+        assert_eq!(reader.selected_text().as_deref(), Some("🌕Écho\n第二"));
+        assert_eq!(reader.current_paragraph().as_deref(), Some("甲🌕Écho"));
+        let found = Loc { off: 2, ..start };
+        reader.highlight_search(found, "écho");
+        assert_eq!(
+            reader.search_range(),
+            Some((found, Loc { off: 6, ..found }))
+        );
+        reader.highlight_search(found, "other");
+        assert_eq!(reader.search_range(), None);
+    }
+
+    #[test]
+    fn reader_preferences_clamp_font_and_use_stable_theme_names() {
+        let mut reader = reader();
+        let anchor = Loc {
+            chapter: 0,
+            para: 1,
+            off: 2,
+        };
+        reader.book.as_mut().unwrap().loc = anchor;
+        reader.apply_preferences(99.0, Some("dark"));
+        assert_eq!(reader.loc(), Some(anchor));
+        assert_eq!(reader.preferences(), (48.0, Some("dark")));
+        assert!(reader.layout_dirty);
+        reader.apply_preferences(18.266, Some("light"));
+        assert_eq!(reader.preferences(), (18.3, Some("light")));
+        reader.apply_preferences(f32::NAN, Some("unknown"));
+        assert_eq!(reader.preferences(), (DEFAULT_FONT_SIZE, None));
+        reader.apply_preferences(11.0, Some("paper"));
+        assert_eq!(reader.preferences(), (12.0, Some("paper")));
+    }
+
+    #[test]
+    fn single_finger_swipe_flips_without_treating_multitouch_or_vertical_motion_as_turns() {
+        use egui::TouchPhase::{Cancel, End, Start};
+        let mut gesture = TouchGesture::default();
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 500.0));
+        let touch = |id, phase, x, y| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos: egui::pos2(x, y),
+            force: None,
+        };
+        assert_eq!(
+            gesture.update(&[touch(1, Start, 330.0, 200.0)], canvas, true),
+            (None, true)
+        );
+        assert_eq!(
+            gesture.update(&[touch(1, End, 230.0, 201.0)], canvas, true),
+            (Some(Navigation::Page(1)), true)
+        );
+        assert_eq!(
+            gesture.update(
+                &[touch(2, Start, 180.0, 10.0), touch(2, End, 180.0, 110.0)],
+                canvas,
+                true
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            gesture.update(
+                &[
+                    touch(3, Start, 80.0, 200.0),
+                    touch(4, Start, 155.0, 200.0),
+                    touch(3, End, 200.0, 200.0),
+                    touch(4, Cancel, 155.0, 200.0)
+                ],
+                canvas,
+                true
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            gesture.update(
+                &[touch(5, Start, 180.0, 50.0), touch(5, End, 182.0, 52.0)],
+                canvas,
+                true
+            ),
+            (Some(Navigation::Page(-1)), true)
+        );
+    }
+
+    #[test]
+    fn arrows_and_page_edges_choose_chapter_boundaries() {
+        let mut reader = reader();
+        let ctx = egui::Context::default();
+        frame(&mut reader, &ctx, vec![]);
+        reader.layout_dirty = false;
+        assert_eq!(
+            frame(&mut reader, &ctx, vec![press(Key::ArrowUp)]),
+            Some((0, false))
+        );
+        assert_eq!(
+            frame(&mut reader, &ctx, vec![press(Key::ArrowDown)]),
+            Some((2, false))
+        );
+        reader.page = 0;
+        assert_eq!(
+            frame(&mut reader, &ctx, vec![press(Key::ArrowLeft)]),
+            Some((0, true))
+        );
+        reader.page = 2;
+        assert_eq!(
+            frame(&mut reader, &ctx, vec![press(Key::ArrowRight)]),
+            Some((2, false))
+        );
+        reader.book.as_mut().unwrap().chapter = 2;
+        assert_eq!(frame(&mut reader, &ctx, vec![press(Key::ArrowDown)]), None);
+        assert!(reader.pending.is_none());
+    }
+
+    #[test]
+    fn page_halves_and_keyboard_work_with_the_page_focused() {
+        let mut reader = reader();
+        let ctx = egui::Context::default();
+        frame(&mut reader, &ctx, vec![]);
+        reader.layout_dirty = false;
+        let right = egui::pos2(700.0, 400.0);
+        frame(
+            &mut reader,
+            &ctx,
+            vec![egui::Event::PointerMoved(right), button(right, true)],
+        );
+        frame(&mut reader, &ctx, vec![button(right, false)]);
+        let request = reader.pending.take().unwrap();
+        assert!(matches!(request.position, Flip::Page(2)));
+        assert_eq!(request.turn, 1);
+        frame(&mut reader, &ctx, vec![press(Key::ArrowLeft)]);
+        let request = reader.pending.take().unwrap();
+        assert!(matches!(request.position, Flip::Page(0)));
+        assert_eq!(request.turn, -1);
+        let left = egui::pos2(100.0, 400.0);
+        frame(
+            &mut reader,
+            &ctx,
+            vec![egui::Event::PointerMoved(left), button(left, true)],
+        );
+        frame(&mut reader, &ctx, vec![button(left, false)]);
+        assert!(matches!(
+            reader.pending.take().unwrap().position,
+            Flip::Page(0)
+        ));
+    }
+
+    #[test]
+    fn dragging_across_a_page_does_not_trigger_navigation() {
+        let mut reader = reader();
+        let ctx = egui::Context::default();
+        frame(&mut reader, &ctx, vec![]);
+        reader.layout_dirty = false;
+        let left = egui::pos2(100.0, 400.0);
+        let right = egui::pos2(700.0, 400.0);
+        frame(
+            &mut reader,
+            &ctx,
+            vec![egui::Event::PointerMoved(left), button(left, true)],
+        );
+        frame(&mut reader, &ctx, vec![egui::Event::PointerMoved(right)]);
+        assert_eq!(frame(&mut reader, &ctx, vec![button(right, false)]), None);
+        assert!(reader.pending.is_none());
     }
 }

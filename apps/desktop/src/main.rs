@@ -1,10 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agent_cli;
 #[path = "../../android/src/automatic_manga.rs"]
 mod automatic_manga;
 mod chapter_analysis;
 mod comic;
 mod covers;
+mod drama;
 mod generate;
 mod illustrations;
 mod model_settings;
@@ -21,6 +23,10 @@ mod theme;
 mod ui;
 mod updates;
 mod workers;
+
+#[cfg(test)]
+#[path = "../../android/src/mobile_ui.rs"]
+mod android_layout_tests;
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichText};
 use opening::{Opening, Returning};
@@ -44,6 +50,7 @@ struct Options {
     legacy: Option<PathBuf>,
     bench: Option<PathBuf>,
     pairing: Option<pairing_cli::Command>,
+    agent: Option<Vec<OsString>>,
 }
 
 fn path_value(value: Option<OsString>, flag: &str) -> Result<PathBuf, String> {
@@ -59,9 +66,14 @@ fn options() -> Result<Option<Options>, String> {
     let mut legacy = None;
     let mut bench = None;
     let mut pairing = None;
+    let mut agent = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("agent") => {
+                agent = Some(args.collect());
+                break;
+            }
             Some("--data-dir") => data_dir = Some(path_value(args.next(), "--data-dir")?),
             Some("--import") => import = Some(path_value(args.next(), "--import")?),
             Some("--migrate-legacy") => legacy = Some(path_value(args.next(), "--migrate-legacy")?),
@@ -107,6 +119,7 @@ fn options() -> Result<Option<Options>, String> {
                 println!("velmira-native [--data-dir PATH] [--import BOOK] [--migrate-legacy OLD_DATA_DIR] [--bench-startup LOG.jsonl]");
                 println!("velmira-native [--data-dir PATH] [--pair-listen IP:PORT | --pair-connect IP:PORT | --paired-devices | --unpair-device ID]");
                 println!("velmira-native [--data-dir PATH] [--sync-listen IP:PORT PEER_ID | --sync-connect IP:PORT PEER_ID]");
+                println!("velmira-native [--data-dir PATH] agent <status|books|models|manga ...>");
                 return Ok(None);
             }
             _ => return Err(format!("Unknown option: {}", arg.to_string_lossy())),
@@ -114,6 +127,14 @@ fn options() -> Result<Option<Options>, String> {
     }
     if pairing.is_some() && (import.is_some() || legacy.is_some() || bench.is_some()) {
         return Err("Pairing cannot run together with import, migration, or benchmarking.".into());
+    }
+    if agent.is_some()
+        && (pairing.is_some() || import.is_some() || legacy.is_some() || bench.is_some())
+    {
+        return Err(
+            "Agent commands cannot run together with pairing, import, migration, or benchmarking."
+                .into(),
+        );
     }
     let data_dir = data_dir
         .or_else(|| {
@@ -131,6 +152,7 @@ fn options() -> Result<Option<Options>, String> {
         legacy,
         bench,
         pairing,
+        agent,
     }))
 }
 
@@ -157,6 +179,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(error.into());
         }
     };
+    if let Some(args) = options.agent {
+        pairing_cli::attach_console();
+        let args = args
+            .into_iter()
+            .map(|arg| {
+                arg.into_string()
+                    .map_err(|_| "Agent arguments must be valid UTF-8.".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Err(error) = agent_cli::run(args, &options.data_dir) {
+            eprintln!("{}", serde_json::json!({ "type": "error", "error": error }));
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if let Some(command) = options.pairing {
         pairing_cli::attach_console();
         return pairing_cli::run(command, &options.data_dir);
@@ -185,6 +222,8 @@ struct App {
     importer: ImportWorker,
     localized: bool,
     night: bool,
+    global_theme: theme::AppTheme,
+    nav_expanded: bool,
     reader_sidebar_open: bool,
     compact_shelf: bool,
     saved_preferences: preferences::SavedPreferences,
@@ -200,6 +239,7 @@ struct App {
     comic: comic::Comic,
     companion: Companion,
     generator: generate::Generator,
+    drama: drama::Studio,
     reading_ai: reading_ai::ReadingAi,
     analysis: chapter_analysis::Analysis,
     automatic_manga: automatic_manga::AutomaticManga,
@@ -207,6 +247,8 @@ struct App {
     automatic_style: String,
     updates: updates::Updates,
     settings: settings::SettingsState,
+    models_open: bool,
+    models_return: Option<ModelSettingsReturn>,
     settings_open: bool,
     preferences_open: bool,
     plugins_open: bool,
@@ -287,10 +329,17 @@ enum View {
     Shelf,
     Novel,
     Comic,
+    Drama,
+    Models,
     Preferences,
     Settings,
     Plugins,
     About,
+}
+
+enum ModelSettingsReturn {
+    Manga,
+    ReadingAi,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -437,12 +486,26 @@ impl App {
         options: Options,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let data_dir = options.data_dir.clone();
-        let (saved_preferences, prefs) = preferences::SavedPreferences::load(&options.data_dir);
+        let (saved_preferences, mut prefs) = preferences::SavedPreferences::load(&options.data_dir);
+        let global_theme = prefs
+            .app_theme
+            .as_deref()
+            .and_then(theme::AppTheme::from_name)
+            .or_else(|| prefs.paper.as_deref().and_then(theme::AppTheme::from_name))
+            .unwrap_or(if prefs.night {
+                theme::AppTheme::Dark
+            } else {
+                theme::AppTheme::Paper
+            });
+        if prefs.app_theme.is_none() {
+            prefs.paper = None;
+        }
+        prefs.night = global_theme.night();
         theme::apply(&ctx, prefs.night);
         let mut fonts = FontDefinitions::default();
         fonts.font_data.insert(
             "velmira-cjk".into(),
-            Arc::new(FontData::from_static(workers::CJK_FONT)),
+            Arc::new(FontData::from_static(workers::cjk_font())),
         );
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             let list = fonts.families.entry(family.clone()).or_default();
@@ -467,9 +530,16 @@ impl App {
             .enabled()
             .then(|| Instant::now() + Duration::from_secs(300));
         let mut reader = Reader::new(layout);
+        reader.set_follow_theme(global_theme.name());
         reader.apply_preferences(prefs.font_size, prefs.paper.as_deref());
         let (font_size, paper) = reader.preferences();
-        let settings = settings::SettingsState::new(font_size, paper);
+        let settings = settings::SettingsState::new(
+            font_size,
+            paper,
+            prefs.nav_expanded,
+            prefs.compact,
+            prefs.contents,
+        );
         let model_pool = Arc::new(model_settings::SharedPool::default());
         Ok(Self {
             store,
@@ -478,6 +548,8 @@ impl App {
             importer,
             localized: true,
             night: prefs.night,
+            global_theme,
+            nav_expanded: prefs.nav_expanded,
             reader_sidebar_open: prefs.contents,
             compact_shelf: prefs.compact,
             saved_preferences,
@@ -494,6 +566,7 @@ impl App {
             comic,
             companion: Companion::default(),
             generator: generate::Generator::new(&options.data_dir, Arc::clone(&model_pool)),
+            drama: drama::Studio::new(&options.data_dir, Arc::clone(&model_pool)),
             reading_ai: reading_ai::ReadingAi::new(&options.data_dir, model_pool),
             analysis: chapter_analysis::Analysis::new(&options.data_dir),
             automatic_manga: automatic_manga::AutomaticManga::new(&options.data_dir),
@@ -501,6 +574,8 @@ impl App {
             automatic_style: String::new(),
             updates,
             settings,
+            models_open: false,
+            models_return: None,
             settings_open: false,
             preferences_open: false,
             plugins_open: false,
@@ -1437,14 +1512,12 @@ impl App {
                 ui::empty_state(ui, p, title, message);
                 if self.storage_ready && self.shelf_filter == ShelfFilter::default() {
                     ui.add_space(12.0);
-                    if ui::primary_button(
-                        ui,
-                        p,
-                        theme::Tokens::desktop(),
-                        self.tr("导入书籍", "Import book"),
-                    )
-                    .clicked()
-                    {
+                    let label = self.tr("导入书籍", "Import book");
+                    let button =
+                        egui::Button::new(RichText::new(label).strong().color(p.on_accent))
+                            .fill(p.accent)
+                            .min_size(egui::vec2(160.0, 34.0));
+                    if ui.add(button).clicked() {
                         self.start_import(ImportRequest::Pick);
                     }
                 }
@@ -1765,21 +1838,27 @@ impl App {
             } else {
                 filtered.len()
             };
+            ui.style_mut().interaction.tooltip_delay = 0.15;
             egui::ScrollArea::vertical()
                 .id_salt(("toc", self.toc_filter.as_str()))
                 .show_rows(ui, 32.0, length, |ui, rows| {
                     for row in rows {
                         let index = if query.is_empty() { row } else { filtered[row] };
+                        let title = &self.reader.toc()[index];
                         if ui
                             .add_sized(
                                 [ui.available_width(), 32.0],
                                 egui::Button::selectable(
                                     self.reader.chapter_index() == index as u32,
-                                    &self.reader.toc()[index],
+                                    title,
                                 )
                                 .truncate(),
                             )
-                            .on_hover_text(&self.reader.toc()[index])
+                            .on_hover_text(format!(
+                                "{}\n{}",
+                                title,
+                                self.tr("点击跳转", "Jump to chapter")
+                            ))
                             .clicked()
                         {
                             jump = Some(Loc {
@@ -1980,10 +2059,48 @@ impl App {
     }
 
     fn close_pages(&mut self) {
+        self.models_open = false;
+        self.models_return = None;
+        self.drama.open = false;
         self.settings_open = false;
         self.preferences_open = false;
         self.plugins_open = false;
         self.about_open = false;
+    }
+
+    fn open_model_settings(&mut self) {
+        self.models_return = if self.generator.open {
+            Some(ModelSettingsReturn::Manga)
+        } else if self.reading_ai.is_open() {
+            Some(ModelSettingsReturn::ReadingAi)
+        } else {
+            None
+        };
+        self.close_overlays();
+        self.models_open = true;
+        self.generator.open_config();
+    }
+
+    fn open_drama(&mut self, use_chapter: bool) {
+        self.close_overlays();
+        self.close_pages();
+        self.drama.open = true;
+        if !use_chapter {
+            return;
+        }
+        if let Some(source) = self
+            .reader
+            .selected_text()
+            .or_else(|| self.reader.comic_source())
+        {
+            let chapter = self.reader.chapter_index();
+            let title = self.reader.toc().get(chapter as usize);
+            let label = match title {
+                Some(title) => format!("{} · {}", self.reader.book_title(), title),
+                None => self.reader.book_title().to_owned(),
+            };
+            self.drama.offer_source(label, source);
+        }
     }
 
     fn close_overlays(&mut self) {
@@ -1994,6 +2111,18 @@ impl App {
         self.automatic_manga.visible = false;
         self.illustrations.close();
         self.companion.picker = false;
+    }
+
+    fn open_reader_manga(&mut self) {
+        if !self.reader.ready() {
+            return;
+        }
+        if let (Some(book), Some(source)) = (self.reader.book_id(), self.reader.comic_source()) {
+            let book = book.to_owned();
+            let chapter = self.reader.chapter_index();
+            self.close_overlays();
+            self.generator.prepare(book, chapter, source);
+        }
     }
 
     fn overlay_open(&self) -> bool {
@@ -2025,24 +2154,43 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn set_global_theme(&mut self, ctx: &egui::Context, night: bool) {
-        self.night = night;
-        theme::apply(ctx, night);
+    fn set_global_theme(&mut self, ctx: &egui::Context, theme: theme::AppTheme) {
+        self.global_theme = theme;
+        self.night = theme.night();
+        theme::apply(ctx, self.night);
+        self.reader.set_follow_theme(theme.name());
         let font = self.settings.font_size;
         self.reader.apply_preferences(font, None);
         self.settings.paper = None;
+        ctx.request_repaint();
     }
 
     fn set_reading_theme(&mut self, ctx: &egui::Context, paper: String) {
-        self.night = paper == "dark";
+        let theme = theme::AppTheme::from_name(&paper).unwrap_or(theme::AppTheme::Paper);
+        self.global_theme = theme;
+        self.night = theme.night();
         theme::apply(ctx, self.night);
+        self.reader.set_follow_theme(theme.name());
         self.reader
             .apply_preferences(self.settings.font_size, Some(&paper));
         self.settings.paper = Some(paper);
+        ctx.request_repaint();
     }
 
     fn show_settings(&mut self, ui: &mut egui::Ui) {
+        self.settings.nav_expanded = self.nav_expanded;
+        self.settings.compact_shelf = self.compact_shelf;
+        self.settings.reader_sidebar_open = self.reader_sidebar_open;
         let action = settings::show(ui, &mut self.settings, self.night);
+        let interface_changed = self.settings.nav_expanded != self.nav_expanded
+            || self.settings.compact_shelf != self.compact_shelf
+            || self.settings.reader_sidebar_open != self.reader_sidebar_open;
+        self.nav_expanded = self.settings.nav_expanded;
+        self.compact_shelf = self.settings.compact_shelf;
+        self.reader_sidebar_open = self.settings.reader_sidebar_open;
+        if interface_changed {
+            ui.ctx().request_repaint();
+        }
         match action {
             Some(settings::Action::Pair) => match pairing_cli::invite(&self.data_dir) {
                 Ok(invite) => {
@@ -2075,22 +2223,24 @@ impl App {
     }
 
     fn show_preferences(&mut self, ui: &mut egui::Ui) {
+        let mut global_theme = Some(self.global_theme.name().to_owned());
         let action = reading_preferences::show(
             ui,
             self.night,
             self.localized,
             &mut self.settings.font_size,
-            &mut self.settings.paper,
+            &mut global_theme,
             &mut self.settings.page_style,
             &mut self.settings.fit_width,
         );
         match action {
             Some(reading_preferences::Action::Font(font)) => {
-                self.reader
-                    .apply_preferences(font, self.settings.paper.as_deref());
+                let (_, paper) = self.reader.preferences();
+                self.reader.apply_preferences(font, paper);
             }
             Some(reading_preferences::Action::Paper(paper)) => {
-                self.set_reading_theme(ui.ctx(), paper);
+                let theme = theme::AppTheme::from_name(&paper).unwrap_or(theme::AppTheme::Paper);
+                self.set_global_theme(ui.ctx(), theme);
             }
             Some(reading_preferences::Action::PageStyle(style)) => self.settings.page_style = style,
             Some(reading_preferences::Action::FitWidth(fit)) => {
@@ -2104,12 +2254,16 @@ impl App {
     fn show_plugins(&mut self, ui: &mut egui::Ui) {
         match plugins::show(ui, &mut self.plugins, &self.data_dir, self.night) {
             Some(plugins::PluginAction::Import) => {
-                if let Some(path) = rfd::FileDialog::new()
+                let folder = self.data_dir.join("plugins");
+                if let Err(error) = std::fs::create_dir_all(&folder) {
+                    self.say(error.to_string(), true);
+                } else if let Some(path) = rfd::FileDialog::new()
+                    .set_directory(folder)
                     .add_filter("Velmira 插件", &["json"])
                     .pick_file()
                 {
-                    match self.plugins.import(&self.data_dir, &path) {
-                        Ok(()) => self.say("插件已导入并启用。".into(), false),
+                    match self.plugins.import(&path) {
+                        Ok(()) => {}
                         Err(error) => self.say(error, true),
                     }
                 }
@@ -2169,98 +2323,120 @@ impl App {
         }
     }
 
-    fn show_scene(&mut self, root: &mut egui::Ui, view: View) {
+    fn show_navigation(&mut self, root: &mut egui::Ui, view: View) {
         let ctx = root.ctx().clone();
-        let wide_nav =
-            root.available_width() >= 900.0 && self.opening.is_none() && self.returning.is_none();
-        if wide_nav {
-            let active = match view {
-                View::Shelf | View::Novel => ui::NavAction::Library,
-                View::Comic => ui::NavAction::Manga,
-                View::Preferences => ui::NavAction::Preferences,
-                View::Settings => ui::NavAction::Settings,
-                View::Plugins => ui::NavAction::Plugins,
-                View::About => ui::NavAction::About,
-            };
-            let mut selected = None;
-            let mut open_ai = false;
-            egui::SidePanel::left("velmira-navigation")
-                .exact_width(196.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::palette(self.night).surface)
-                        .inner_margin(egui::Margin::symmetric(10, 12)),
-                )
-                .show_inside(root, |ui| {
-                    selected = ui::nav_rail(
-                        ui,
-                        theme::palette(self.night),
-                        theme::Tokens::desktop(),
-                        active,
-                        self.localized,
-                    );
-                    ui.add_space(12.0);
-                    open_ai = ui::secondary_button(
-                        ui,
-                        theme::palette(self.night),
-                        theme::Tokens::desktop(),
-                        "阅读 AI",
-                    )
-                    .clicked();
-                });
-            if open_ai {
+        let active = match view {
+            View::Shelf | View::Novel | View::Comic if self.reading_ai.is_open() => {
+                ui::NavAction::ReadingAi
+            }
+            View::Shelf | View::Novel | View::Comic => ui::NavAction::Library,
+            View::Drama => ui::NavAction::Drama,
+            View::Models => ui::NavAction::Models,
+            View::Preferences => ui::NavAction::Preferences,
+            View::Settings => ui::NavAction::Settings,
+            View::Plugins => ui::NavAction::Plugins,
+            View::About => ui::NavAction::About,
+        };
+        let mut selected = None;
+        let mut toggle_nav = false;
+        let nav_expansion = ctx.animate_bool_with_time_and_easing(
+            egui::Id::new("velmira-nav-expansion"),
+            self.nav_expanded,
+            0.22,
+            egui::emath::easing::cubic_out,
+        );
+        let nav_width = 72.0 + (196.0 - 72.0) * nav_expansion;
+        egui::SidePanel::left("velmira-navigation")
+            .exact_width(nav_width)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::palette(self.night).surface)
+                    .inner_margin(egui::Margin::symmetric(10, 12)),
+            )
+            .show_inside(root, |ui| {
+                selected = ui::nav_rail(
+                    ui,
+                    theme::palette(self.night),
+                    theme::Tokens::desktop(),
+                    active,
+                    nav_expansion,
+                    self.localized,
+                    &mut toggle_nav,
+                );
+            });
+        if toggle_nav {
+            self.nav_expanded = !self.nav_expanded;
+            ctx.request_repaint();
+        }
+        match selected {
+            Some(ui::NavAction::Library) => {
                 self.close_overlays();
                 self.close_pages();
+                self.return_to_shelf(&ctx);
+            }
+            Some(ui::NavAction::ReadingAi) => {
                 let source = self
                     .reader
                     .selected_text()
                     .or_else(|| self.reader.current_paragraph())
                     .unwrap_or_default();
+                self.close_overlays();
+                self.close_pages();
                 self.reading_ai.prepare(source, self.localized);
             }
-            match selected {
-                Some(ui::NavAction::Library) => {
-                    self.close_overlays();
-                    self.close_pages();
-                    self.return_to_shelf(&ctx);
+            Some(ui::NavAction::Drama) => self.open_drama(false),
+            Some(ui::NavAction::Models) => {
+                if !self.models_open {
+                    self.open_model_settings();
                 }
-                Some(ui::NavAction::Manga) => {
-                    self.close_overlays();
-                    self.close_pages();
-                    self.generator.open = true;
-                }
-                Some(ui::NavAction::Models) => {
-                    self.close_overlays();
-                    self.close_pages();
-                    self.generator.open_config();
-                }
-                Some(ui::NavAction::Preferences) => {
-                    self.close_overlays();
-                    self.close_pages();
-                    self.preferences_open = true;
-                }
-                Some(ui::NavAction::Settings) => {
-                    self.close_overlays();
-                    self.close_pages();
-                    self.settings.refresh_devices(&self.data_dir);
-                    self.settings_open = true;
-                }
-                Some(ui::NavAction::Plugins) => {
-                    self.close_overlays();
-                    self.close_pages();
-                    self.plugins_open = true;
-                }
-                Some(ui::NavAction::About) => {
-                    self.close_overlays();
-                    self.close_pages();
-                    self.about_open = true;
-                }
-                None => {}
+            }
+            Some(ui::NavAction::Preferences) => {
+                self.close_overlays();
+                self.close_pages();
+                self.preferences_open = true;
+            }
+            Some(ui::NavAction::Settings) => {
+                self.close_overlays();
+                self.close_pages();
+                self.settings.refresh_devices(&self.data_dir);
+                self.settings_open = true;
+            }
+            Some(ui::NavAction::Plugins) => {
+                self.close_overlays();
+                self.close_pages();
+                self.plugins_open = true;
+            }
+            Some(ui::NavAction::About) => {
+                self.close_overlays();
+                self.close_pages();
+                self.about_open = true;
+            }
+            None => {}
+        }
+    }
+
+    fn show_scene(&mut self, root: &mut egui::Ui, view: View, wide_nav: bool) {
+        let ctx = root.ctx().clone();
+        if matches!(
+            view,
+            View::Drama
+                | View::Models
+                | View::Preferences
+                | View::Settings
+                | View::Plugins
+                | View::About
+        ) {
+            let elapsed = (ctx.input(|input| input.time) - self.view_entered).max(0.0);
+            if elapsed < 0.18 {
+                let progress = (elapsed / 0.18).clamp(0.0, 1.0) as f32;
+                root.multiply_opacity(0.72 + 0.28 * progress);
+                ctx.request_repaint();
             }
         }
         let p = theme::palette(self.night);
         let mut import_request = None;
-        if self.generator.open {
+        let mut open_models = false;
+        if view == View::Novel && self.generator.open {
             egui::SidePanel::right("manga-project-dock")
                 .width_range(420.0..=680.0)
                 .default_width(560.0)
@@ -2272,6 +2448,7 @@ impl App {
                 .show_inside(root, |ui| {
                     import_request = self.generator.show(ui);
                 });
+            open_models = self.generator.take_model_settings_request();
         } else if self.reading_ai.is_open() {
             egui::SidePanel::right("reading-ai-dock")
                 .width_range(400.0..=560.0)
@@ -2282,6 +2459,7 @@ impl App {
                         .inner_margin(egui::Margin::symmetric(16, 12)),
                 )
                 .show_inside(root, |ui| self.reading_ai.show(ui));
+            open_models = self.reading_ai.take_model_settings_request();
         } else if self.automatic_manga.visible {
             let mut style = self.automatic_style.clone();
             egui::SidePanel::right("automatic-manga-dock")
@@ -2313,6 +2491,7 @@ impl App {
         let mut back = false;
         let mut toggle_theme = false;
         let mut generate_comic = false;
+        let mut open_drama = false;
         let mut open_reading_ai = false;
         let mut open_preferences = false;
         let mut open_auto = false;
@@ -2336,14 +2515,26 @@ impl App {
         .show_inside(root, |ui| {
             if matches!(
                 view,
-                View::Preferences | View::Settings | View::Plugins | View::About
+                View::Drama
+                    | View::Models
+                    | View::Preferences
+                    | View::Settings
+                    | View::Plugins
+                    | View::About
             ) {
                 ui.horizontal(|ui| {
-                    if ui.button(self.tr("返回书架", "Library")).clicked() {
+                    let label = if view == View::Models {
+                        "返回"
+                    } else {
+                        self.tr("返回书架", "Library")
+                    };
+                    if ui.button(label).clicked() {
                         back = true;
                     }
                     ui.separator();
                     let title = match view {
+                        View::Drama => "创作工作室",
+                        View::Models => "设置",
                         View::Preferences => "阅读设置",
                         View::Settings => "离线与同步",
                         View::Plugins => "插件",
@@ -2351,6 +2542,16 @@ impl App {
                         _ => unreachable!(),
                     };
                     ui.label(RichText::new(title).strong().color(p.ink));
+                    if matches!(view, View::Drama | View::Models) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if self.night {
+                                "日间模式"
+                            } else {
+                                "夜间模式"
+                            };
+                            toggle_theme = ui.button(label).clicked();
+                        });
+                    }
                 });
                 return;
             }
@@ -2388,8 +2589,15 @@ impl App {
                 if ui.add_enabled(enabled, button).clicked() {
                     self.start_import(ImportRequest::Pick);
                 }
+                if !wide_nav && view == View::Shelf && ui.button("小说转漫剧").clicked() {
+                    open_drama = true;
+                }
                 if !wide_nav {
                     ui.menu_button(self.tr("设置", "Settings"), |ui| {
+                        if ui.button("模型与连接").clicked() {
+                            open_models = true;
+                            ui.close();
+                        }
                         if ui.button(self.tr("阅读设置", "Reading settings")).clicked() {
                             self.close_overlays();
                             self.close_pages();
@@ -2417,12 +2625,16 @@ impl App {
                     open_reading_ai = true;
                 }
                 if view == View::Novel {
+                    generate_comic = ui
+                        .add_enabled(self.reader.ready(), egui::Button::new("漫画项目"))
+                        .clicked();
                     ui.menu_button(self.tr("更多", "More"), |ui| {
-                        if ui.button("新建漫画项目").clicked() {
-                            generate_comic = true;
-                        }
                         if ui.button("自动漫画项目").clicked() {
                             open_auto = true;
+                        }
+                        if ui.button("小说转漫剧").clicked() {
+                            open_drama = true;
+                            ui.close();
                         }
                         if ui
                             .button(self.tr("并排阅读", "Read side by side"))
@@ -2473,7 +2685,12 @@ impl App {
             }
         });
         if toggle_theme {
-            self.set_global_theme(&ctx, !self.night);
+            let theme = if self.global_theme == theme::AppTheme::Dark {
+                theme::AppTheme::Light
+            } else {
+                theme::AppTheme::Dark
+            };
+            self.set_global_theme(&ctx, theme);
             ctx.request_repaint();
         }
         if toggle_sidebar {
@@ -2483,12 +2700,13 @@ impl App {
             self.close_overlays();
         }
         if generate_comic {
-            self.close_overlays();
-            if let (Some(book), Some(source)) = (self.reader.book_id(), self.reader.comic_source())
-            {
-                self.generator
-                    .prepare(book.to_owned(), self.reader.chapter_index(), source);
-            }
+            self.open_reader_manga();
+        }
+        if open_drama {
+            self.open_drama(view == View::Novel);
+        }
+        if open_models {
+            self.open_model_settings();
         }
         if open_reading_ai {
             self.close_overlays();
@@ -2557,7 +2775,16 @@ impl App {
             }
         }
         let p = theme::palette(self.night);
-        if view == View::Preferences {
+        if view == View::Drama {
+            if egui::CentralPanel::default()
+                .show_inside(root, |ui| self.drama.show(ui))
+                .inner
+            {
+                self.open_model_settings();
+            }
+        } else if view == View::Models {
+            egui::CentralPanel::default().show_inside(root, |ui| self.generator.show_models(ui));
+        } else if view == View::Preferences {
             egui::CentralPanel::default().show_inside(root, |ui| self.show_preferences(ui));
         } else if view == View::Settings {
             egui::CentralPanel::default().show_inside(root, |ui| self.show_settings(ui));
@@ -2641,6 +2868,13 @@ impl App {
                     self.reader
                         .show(ui, self.localized, resizing, dialog_open, reader_keys);
             });
+            if let Some(paper) = self.reader.take_theme_change() {
+                match paper {
+                    Some(paper) => self.set_reading_theme(&ctx, paper.to_owned()),
+                    None => self.set_global_theme(&ctx, self.global_theme),
+                }
+                ctx.request_repaint();
+            }
             if let Some((chapter, last_page)) = chapter_step {
                 if let Some((book_id, chapter)) = self.reader.prepare_adjacent(chapter, last_page) {
                     if !self.send(Command::ReadChapter { book_id, chapter }) {
@@ -2687,10 +2921,16 @@ impl App {
             self.start_import(request);
         }
         if back {
-            self.return_to_shelf(&ctx);
+            if view == View::Models {
+                self.models_open = false;
+                ctx.request_repaint();
+            } else {
+                self.return_to_shelf(&ctx);
+            }
         }
     }
     fn draw(&mut self, ctx: &egui::Context) {
+        self.drama.poll(ctx);
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F12)) {
             self.ui_preview = !self.ui_preview;
         }
@@ -2725,6 +2965,20 @@ impl App {
         }
         let closing = ctx.input(|input| input.viewport().close_requested());
         let (font_size, paper) = self.reader.preferences();
+        if let Some(paper) = paper.and_then(theme::AppTheme::from_name) {
+            if self.global_theme != paper {
+                self.global_theme = paper;
+                self.night = paper.night();
+                theme::apply(ctx, self.night);
+                self.reader.set_follow_theme(paper.name());
+            }
+        } else {
+            self.reader.set_follow_theme(self.global_theme.name());
+            if self.night != self.global_theme.night() {
+                self.night = self.global_theme.night();
+                theme::apply(ctx, self.night);
+            }
+        }
         self.settings.font_size = font_size;
         self.settings.paper = paper.map(str::to_owned);
         self.saved_preferences.update(
@@ -2733,8 +2987,10 @@ impl App {
                 night: self.night,
                 contents: self.reader_sidebar_open,
                 compact: self.compact_shelf,
+                nav_expanded: self.nav_expanded,
                 font_size,
                 paper: paper.map(str::to_owned),
+                app_theme: Some(self.global_theme.name().to_owned()),
             },
             closing,
         );
@@ -2761,7 +3017,11 @@ impl App {
         }) {
             self.start_import(ImportRequest::File(path));
         }
-        let view = if self.preferences_open {
+        let mut view = if self.models_open {
+            View::Models
+        } else if self.drama.open {
+            View::Drama
+        } else if self.preferences_open {
             View::Preferences
         } else if self.settings_open {
             View::Settings
@@ -2776,24 +3036,74 @@ impl App {
         } else {
             View::Shelf
         };
-        let ready = self.reader.ready() || self.comic.ready();
         if self.opening.is_some()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             if self.opening.as_ref().is_some_and(|open| open.loaded) {
                 self.close_reader();
+                view = View::Shelf;
                 ctx.request_repaint();
-                self.show_scene(
-                    &mut opening::scene(ctx, egui::Id::new("shelf-scene"), true, ctx.screen_rect()),
-                    View::Shelf,
-                );
-                return;
             }
             self.opening = None;
         }
+        let ready = self.reader.ready() || self.comic.ready();
         let preparing = !ready && self.opening.as_ref().is_some_and(|open| open.loaded);
-        let reveal = Opening::frame(&mut self.opening, ctx, ready, ctx.screen_rect());
         let returning = self.returning.is_some();
+        let changing_page = self.view != view
+            && matches!(
+                view,
+                View::Shelf
+                    | View::Drama
+                    | View::Models
+                    | View::Preferences
+                    | View::Settings
+                    | View::Plugins
+                    | View::About
+            );
+        if preparing
+            || returning
+            || self
+                .opening
+                .as_ref()
+                .is_some_and(|open| open.loaded && ready)
+            || changing_page
+        {
+            self.close_overlays();
+        }
+        if !self.models_open {
+            match self.models_return.take() {
+                Some(ModelSettingsReturn::Manga) if view == View::Novel => {
+                    self.generator.open = true;
+                }
+                Some(ModelSettingsReturn::Manga) => {}
+                Some(ModelSettingsReturn::ReadingAi) => self.reading_ai.reopen(),
+                None => {}
+            }
+        }
+        let update_panel = self.updates.panel_rect(ctx);
+        let mut scene_bounds = ctx.screen_rect();
+        if let Some(panel) = update_panel {
+            scene_bounds.max.x = scene_bounds.max.x.min(panel.min.x);
+        }
+        let wide_nav = scene_bounds.width() >= 900.0;
+        if wide_nav {
+            // The library and reader share one stationary rail. Only their content
+            // is painted into the animated rectangle.
+            let mut shell = opening::scene(
+                ctx,
+                egui::Id::new("navigation-shell"),
+                self.opening.is_none() && !returning,
+                scene_bounds,
+            );
+            let active = if self.opening.is_some() || returning {
+                View::Shelf
+            } else {
+                view
+            };
+            self.show_navigation(&mut shell, active);
+            scene_bounds = shell.available_rect_before_wrap();
+        }
+        let reveal = Opening::frame(&mut self.opening, ctx, ready, scene_bounds);
         let shown = if preparing || reveal.is_some() || returning {
             View::Shelf
         } else {
@@ -2801,12 +3111,6 @@ impl App {
         };
         let now = ctx.input(|input| input.time);
         if self.view != shown {
-            if matches!(
-                shown,
-                View::Shelf | View::Preferences | View::Settings | View::Plugins | View::About
-            ) {
-                self.close_overlays();
-            }
             self.view_entered = now;
             self.view = shown;
         }
@@ -2815,14 +3119,15 @@ impl App {
                 ctx,
                 egui::Id::new("shelf-scene"),
                 reveal.is_none() && !returning,
-                ctx.screen_rect(),
+                scene_bounds,
             );
-            self.show_scene(&mut ui, View::Shelf);
+            self.show_scene(&mut ui, View::Shelf, wide_nav);
         }
         let return_frame = self
             .returning
             .as_mut()
-            .and_then(|motion| motion.frame(ctx, ctx.screen_rect()));
+            .filter(|_| returning)
+            .and_then(|motion| motion.frame(ctx, scene_bounds));
         if returning && return_frame.is_none() {
             self.close_reader();
             ctx.request_repaint();
@@ -2832,22 +3137,22 @@ impl App {
                 ctx,
                 egui::Id::new("reader-scene"),
                 !preparing && reveal.is_none() && !returning,
-                ctx.screen_rect(),
+                scene_bounds,
             );
             if preparing {
                 ui.set_invisible();
             }
             if let Some(reveal) = reveal.or(return_frame) {
                 reveal.paint(&mut ui, theme::palette(self.night).bg, |ui| {
-                    self.show_scene(ui, view)
+                    self.show_scene(ui, view, wide_nav)
                 });
             } else {
-                self.show_scene(&mut ui, view);
+                self.show_scene(&mut ui, view, wide_nav);
             }
         }
+        self.updates.show(ctx);
         self.annotation_editor(ctx);
         self.comic_picker(ctx);
-        self.updates.show(ctx);
         if self.ui_preview {
             egui::Window::new("UI 验证页 · F12")
                 .default_width(620.0)
@@ -2874,6 +3179,269 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.draw(ctx);
+    }
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_fixed_paper_migrates_to_global_theme_and_follow_mode() {
+        let store_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            store_dir.path().join("reading-preferences.json"),
+            br#"{"night":false,"paper":"dark","font_size":19}"#,
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let app = App::new(
+            ctx.clone(),
+            Instant::now(),
+            Options {
+                data_dir: store_dir.path().to_owned(),
+                import: None,
+                legacy: None,
+                bench: None,
+                pairing: None,
+                agent: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(app.global_theme, theme::AppTheme::Dark);
+        assert!(app.night);
+        assert_eq!(app.reader.preferences().1, None);
+        assert!(ctx.style().visuals.dark_mode);
+    }
+
+    #[test]
+    fn theme_helpers_keep_global_and_reader_state_in_sync() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            ctx.clone(),
+            Instant::now(),
+            Options {
+                data_dir: store_dir.path().to_owned(),
+                import: None,
+                legacy: None,
+                bench: None,
+                pairing: None,
+                agent: None,
+            },
+        )
+        .unwrap();
+        app.updates = updates::Updates::new(Instant::now(), false);
+        app.set_global_theme(&ctx, theme::AppTheme::Dark);
+        assert_eq!(app.global_theme, theme::AppTheme::Dark);
+        assert!(app.night);
+        assert_eq!(app.reader.preferences().1, None);
+        assert!(ctx.style().visuals.dark_mode);
+        app.set_reading_theme(&ctx, "light".into());
+        assert_eq!(app.global_theme, theme::AppTheme::Light);
+        assert!(!app.night);
+        assert_eq!(app.reader.preferences().1, Some("light"));
+        assert!(!ctx.style().visuals.dark_mode);
+        app.set_reading_theme(&ctx, "dark".into());
+        assert_eq!(app.global_theme, theme::AppTheme::Dark);
+        assert!(app.night);
+        assert_eq!(app.reader.preferences().1, Some("dark"));
+        assert!(ctx.style().visuals.dark_mode);
+        app.set_global_theme(&ctx, theme::AppTheme::Paper);
+        assert_eq!(app.global_theme, theme::AppTheme::Paper);
+        assert_eq!(app.reader.preferences().1, None);
+        assert!(!ctx.style().visuals.dark_mode);
+    }
+
+    #[test]
+    fn keeps_shelf_until_first_raster_and_fills_maximized_reader() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            ctx.clone(),
+            Instant::now(),
+            Options {
+                data_dir: store_dir.path().to_owned(),
+                import: None,
+                legacy: None,
+                bench: None,
+                pairing: None,
+                agent: None,
+            },
+        )
+        .unwrap();
+        // Disable the automatic network update in this headless test.
+        app.updates = updates::Updates::new(Instant::now(), false);
+        app.nav_expanded = true;
+        app.reader_sidebar_open = true;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let frame = |app: &mut App, time| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            )
+        };
+        let initial = frame(&mut app, 0.0);
+        let rail = egui::panel::PanelState::load(&ctx, egui::Id::new("velmira-navigation"))
+            .unwrap()
+            .rect;
+        let rail_fill = theme::palette(app.night).surface;
+        let assert_rail = |output: &egui::FullOutput| {
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    matches!(
+                        &shape.shape,
+                        egui::Shape::Rect(rect)
+                            if rect.rect == rail && rect.fill == rail_fill
+                                && shape.clip_rect.contains_rect(rail)
+                    )
+                }),
+                "navigation rail was not painted at {rail:?}"
+            );
+        };
+        assert_rail(&initial);
+        app.open_reader_manga();
+        assert!(!app.generator.open);
+        let dock = egui::Id::new("manga-project-dock");
+        app.generator.open = true;
+        let _ = frame(&mut app, 0.005);
+        assert!(egui::panel::PanelState::load(&ctx, dock).is_none());
+        app.generator.open = false;
+        app.opening = Some(Opening::new("sample".into(), None));
+        app.store_event(
+            &ctx,
+            Event::BookOpened {
+                book: BookSummary {
+                    id: "sample".into(),
+                    title: "Sample".into(),
+                    chapter_count: 1,
+                    progress: None,
+                    format: BookFormat::Txt,
+                },
+                toc: vec!["First".into()],
+                chapter_index: 0,
+                chapter: vm_core::Chapter {
+                    title: "First".into(),
+                    paragraphs: vec!["The page stays still while opening.".repeat(30)],
+                },
+            },
+        );
+        assert_rail(&frame(&mut app, 0.01));
+        assert!(app.view == View::Shelf && !app.reader.ready());
+        let started = Instant::now();
+        let mut time = 0.01;
+        while !app.reader.ready() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+            time = 0.02 + started.elapsed().as_secs_f64();
+            assert_rail(&frame(&mut app, time));
+        }
+        assert!(app.reader.ready() && app.view == View::Shelf);
+        assert_rail(&frame(&mut app, time + 0.15));
+        assert!(app.opening.is_some());
+        let during = ctx
+            .read_response(egui::Id::new("reader-page-surface"))
+            .unwrap()
+            .rect;
+        assert_rail(&frame(&mut app, 6.0));
+        assert!(app.opening.is_none() && app.view == View::Novel);
+        let bounds = ctx
+            .read_response(egui::Id::new("reader-page-surface"))
+            .unwrap()
+            .rect;
+        assert_eq!(during.x_range(), bounds.x_range());
+        assert!(
+            bounds.width() > screen.width() - rail.width() - 280.0 && bounds.height() > 800.0,
+            "{bounds:?}"
+        );
+        assert!(screen.contains_rect(bounds));
+
+        app.updates.open = true;
+        let _ = frame(&mut app, 6.1);
+        let _ = frame(&mut app, 6.2);
+        let docked = ctx
+            .read_response(egui::Id::new("reader-page-surface"))
+            .unwrap()
+            .rect;
+        assert!(
+            docked.right() <= screen.right() - 400.0,
+            "reader scene overlapped the update dock: {docked:?}"
+        );
+        app.updates.open = false;
+        let _ = frame(&mut app, 6.3);
+        let _ = frame(&mut app, 6.4);
+        let restored = ctx
+            .read_response(egui::Id::new("reader-page-surface"))
+            .unwrap()
+            .rect;
+        assert!(
+            restored.right() >= bounds.right() - 1.0,
+            "reader scene did not reclaim the closed dock space: {restored:?}"
+        );
+
+        let companion = BookSummary {
+            id: "companion".into(),
+            title: "Companion".into(),
+            chapter_count: 2,
+            progress: None,
+            format: BookFormat::Cbz,
+        };
+        let make_page = || vm_store::ComicPage {
+            index: 0,
+            bytes: include_bytes!("../../../crates/vm-media/tests/fixtures/page.jpg").to_vec(),
+            media_type: "image/jpeg",
+        };
+        app.companion.pending = Some(companion.id.clone());
+        app.store_event(
+            &ctx,
+            Event::CompanionOpened {
+                novel_id: "old-novel".into(),
+                book: companion.clone(),
+                page: make_page(),
+                source: None,
+            },
+        );
+        assert!(app.comic.book_id().is_none());
+        app.store_event(
+            &ctx,
+            Event::CompanionOpened {
+                novel_id: "sample".into(),
+                book: companion,
+                page: make_page(),
+                source: None,
+            },
+        );
+        let _ = frame(&mut app, 6.5);
+        let _ = frame(&mut app, 6.6);
+        assert!(app.view == View::Novel);
+        assert_eq!(app.reader.book_id(), Some("sample"));
+        assert_eq!(app.comic.book_id(), Some("companion"));
+        let novel = ctx
+            .read_response(egui::Id::new("reader-page-surface"))
+            .unwrap()
+            .rect;
+        assert!(
+            novel.width() < bounds.width(),
+            "split {novel:?}, full {bounds:?}"
+        );
+        assert!(screen.right() - novel.right() >= 250.0, "split {novel:?}");
+        app.comic.close();
+        let _ = frame(&mut app, 6.7);
+        assert_eq!(app.reader.book_id(), Some("sample"));
+        app.open_reader_manga();
+        assert!(app.generator.open);
+        let _ = frame(&mut app, 6.8);
+        assert!(egui::panel::PanelState::load(&ctx, dock).is_some());
+        app.return_to_shelf(&ctx);
+        assert_rail(&frame(&mut app, 7.0));
+        assert_rail(&frame(&mut app, 7.15));
+        assert!(app.returning.is_some());
+        assert_rail(&frame(&mut app, 7.35));
+        assert!(app.returning.is_none());
+        assert!(!app.generator.open);
     }
 }
 

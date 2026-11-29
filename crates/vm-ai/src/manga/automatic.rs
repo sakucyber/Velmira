@@ -16,6 +16,8 @@ pub struct Plan {
     pub last: u32,
     pub layout: Layout,
     pub style: String,
+    #[serde(default)]
+    pub negative_prompt: String,
     #[serde(default = "one_page")]
     pub pages_per_chapter: u8,
 }
@@ -94,6 +96,7 @@ impl Plan {
             .filter(|n| {
                 (1..=3).contains(&self.pages_per_chapter)
                     && *n <= Self::MAX_CHAPTERS / u32::from(self.pages_per_chapter)
+                    && self.negative_prompt.chars().count() <= 600
             })
     }
 
@@ -102,7 +105,7 @@ impl Plan {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Progress {
     pub done: u32,
     pub total: u32,
@@ -155,6 +158,7 @@ impl Job {
         notify: impl FnMut(Progress, u32, Stage),
     ) -> Result<Progress, String> {
         let mut continuity = continuity;
+        let negative_prompt = self.plan.negative_prompt.clone();
         self.run_with(
             source,
             |chapter, text| {
@@ -164,7 +168,15 @@ impl Job {
             },
             |board, layout, style| {
                 service
-                    .render_styled(board, layout, style)
+                    .render_page(
+                        board,
+                        &super::RenderOptions {
+                            layout,
+                            style: style.chars().take(400).collect(),
+                            negative_prompt: negative_prompt.clone(),
+                            ..Default::default()
+                        },
+                    )
                     .map_err(|error| error.to_string())
             },
             paused,
@@ -207,6 +219,11 @@ impl Job {
                         source: text,
                         layout: self.plan.layout,
                         storyboard: None,
+                        settings: super::PageSettings {
+                            style: self.plan.style.chars().take(400).collect(),
+                            negative_prompt: self.plan.negative_prompt.clone(),
+                            ..Default::default()
+                        },
                     })
                     .collect();
                 drafts = self.project.add_all(entries).map_err(error)?;
@@ -261,5 +278,180 @@ impl Job {
 
     pub fn clear(self) -> Result<(), ProjectError> {
         self.project.clear()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Panel;
+    use std::{cell::Cell, io::Cursor};
+
+    #[test]
+    fn multipage_jobs_resume_in_order_and_export_chapter_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automatic.db");
+        let plan = Plan {
+            title: "Novel".into(),
+            first: 4,
+            last: 4,
+            layout: Layout::Rows,
+            style: "".into(),
+            negative_prompt: String::new(),
+            pages_per_chapter: 2,
+        };
+        let sources = chapter_excerpts(4, &["甲一".into(), "乙二".into()], 2).unwrap();
+        let board = |_: u32, text: &str| {
+            Ok(Storyboard {
+                panels: ["First", "Second"]
+                    .map(|visual| Panel {
+                        visual: visual.into(),
+                        source_quote: text.trim().into(),
+                        ..Panel::default()
+                    })
+                    .into(),
+            })
+        };
+        let rendered = Cell::new(0);
+        let render = |storyboard: &Storyboard, _, _: &str| {
+            rendered.set(rendered.get() + 1);
+            Ok(ComicPage {
+                storyboard: storyboard.clone(),
+                image: include_bytes!("../../../vm-media/tests/fixtures/page.jpg").to_vec(),
+                extension: "jpg",
+            })
+        };
+        let mut job = Job::open(&path, plan.clone()).unwrap();
+        assert_eq!(
+            job.run_with(
+                |_, _| Ok(sources.clone()),
+                board,
+                render,
+                || rendered.get() == 1,
+                |_, _, _| {}
+            )
+            .unwrap(),
+            Progress { done: 1, total: 2 }
+        );
+        drop(job);
+        let mut job = Job::open(&path, plan).unwrap();
+        assert_eq!(
+            job.run_with(
+                |_, _| panic!("chapter sources must survive reopening"),
+                board,
+                render,
+                || false,
+                |_, _, _| {}
+            )
+            .unwrap(),
+            Progress { done: 2, total: 2 }
+        );
+        assert_eq!(rendered.get(), 2);
+        let mut output = Cursor::new(Vec::new());
+        let novel_id = "a".repeat(64);
+        job.export(&mut output, &novel_id).unwrap();
+        let mut archive = zip::ZipArchive::new(output).unwrap();
+        let source: vm_core::ComicSource =
+            serde_json::from_reader(archive.by_name(vm_core::COMIC_SOURCE_ENTRY).unwrap()).unwrap();
+        assert_eq!(source.novel_id, novel_id);
+        assert_eq!(source.chapters, [4, 4]);
+        assert_eq!(source.page_for_chapter(4, 1), Some(1));
+    }
+
+    #[test]
+    fn reopens_paused_job_and_reuses_saved_storyboard_after_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pages.sqlite3");
+        let plan = Plan {
+            title: "Novel".into(),
+            first: 3,
+            last: 4,
+            layout: Layout::Rows,
+            style: "ink".into(),
+            negative_prompt: String::new(),
+            pages_per_chapter: 1,
+        };
+        let pause = Cell::new(false);
+        let board_calls = Cell::new(0);
+        let board = |_: u32, text: &str| {
+            board_calls.set(board_calls.get() + 1);
+            Ok(Storyboard {
+                panels: vec![
+                    Panel {
+                        visual: "lake".into(),
+                        source_quote: text.into(),
+                        ..Panel::default()
+                    },
+                    Panel {
+                        visual: "snow".into(),
+                        source_quote: text.into(),
+                        ..Panel::default()
+                    },
+                ],
+            })
+        };
+        let image = include_bytes!("../../../vm-media/tests/fixtures/page.jpg");
+        let render = |board: &Storyboard, layout, style: &str| {
+            assert_eq!((layout, style), (Layout::Rows, "ink"));
+            Ok(ComicPage {
+                storyboard: board.clone(),
+                image: image.to_vec(),
+                extension: "jpg",
+            })
+        };
+        let mut job = Job::open(&path, plan.clone()).unwrap();
+        let progress = job
+            .run_with(
+                |chapter, _| Ok(vec![format!("Chapter {chapter}")]),
+                board,
+                |board, layout, style| {
+                    pause.set(true);
+                    render(board, layout, style)
+                },
+                || pause.get(),
+                |_, _, _| {},
+            )
+            .unwrap();
+        assert_eq!(progress, Progress { done: 1, total: 2 });
+        assert!(matches!(
+            job.export(Cursor::new(Vec::new()), ""),
+            Err(ProjectError::Incomplete)
+        ));
+        drop(job);
+
+        let mut job = Job::open(&path, plan.clone()).unwrap();
+        assert!(job
+            .run_with(
+                |chapter, _| {
+                    assert_eq!(chapter, 4);
+                    Ok(vec!["Last page".into()])
+                },
+                board,
+                |_, _, _| Err("image request failed".into()),
+                || false,
+                |_, _, _| {}
+            )
+            .is_err());
+        assert_eq!(board_calls.get(), 2);
+        drop(job);
+
+        let mut job = Job::open(&path, plan).unwrap();
+        let progress = job
+            .run_with(
+                |_, _| panic!("source already saved"),
+                |_, _| panic!("storyboard already saved"),
+                render,
+                || false,
+                |_, _, _| {},
+            )
+            .unwrap();
+        assert_eq!(progress, Progress { done: 2, total: 2 });
+        let mut out = Cursor::new(Vec::new());
+        assert_eq!(job.export(&mut out, "").unwrap(), 2);
+        let archive = zip::ZipArchive::new(out).unwrap();
+        assert_eq!(
+            archive.file_names().collect::<Vec<_>>(),
+            ["001.jpg", "002.jpg"]
+        );
     }
 }

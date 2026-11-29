@@ -11,7 +11,10 @@ use vm_ai::reading::{
 use zeroize::Zeroizing;
 
 use crate::{
-    model_settings::{read_settings, show_status, Profile, SharedPool},
+    model_settings::{
+        read_settings, show_status, strategy_label, task_candidates, task_label, Profile,
+        SharedPool,
+    },
     plugins,
 };
 
@@ -32,7 +35,9 @@ pub struct ReadingAi {
     settings: PathBuf,
     pool: Arc<SharedPool>,
     file_profile: bool,
+    pool_ready: bool,
     open: bool,
+    model_settings_requested: bool,
     chinese: bool,
     source: String,
     endpoint: String,
@@ -56,7 +61,9 @@ impl ReadingAi {
             settings: data_dir.join("ai-model-pool.json"),
             pool,
             file_profile: false,
+            pool_ready: false,
             open: false,
+            model_settings_requested: false,
             chinese: false,
             source: String::new(),
             endpoint: String::new(),
@@ -83,21 +90,7 @@ impl ReadingAi {
         self.chinese = chinese;
         self.status = None;
         self.response = None;
-        match read_settings(&self.settings) {
-            Ok(Profile::Pools(_)) => self.file_profile = true,
-            Ok(Profile::Legacy(settings)) => {
-                self.file_profile = false;
-                if self.endpoint.is_empty() && self.model.is_empty() {
-                    if let Some(connection) = settings.connections.into_iter().find(|item| {
-                        !item.endpoint.trim().is_empty() && !item.text_model.trim().is_empty()
-                    }) {
-                        self.endpoint = connection.endpoint;
-                        self.model = connection.text_model;
-                    }
-                }
-            }
-            Err(error) => self.status = Some(error),
-        }
+        self.load_profile();
         let source = source.trim();
         self.source = if source.chars().take(MAX_SOURCE_CHARS + 1).count() > MAX_SOURCE_CHARS {
             self.status = Some(
@@ -112,6 +105,38 @@ impl ReadingAi {
         } else {
             source.to_owned()
         };
+    }
+
+    pub fn reopen(&mut self) {
+        self.open = true;
+        self.status = None;
+        self.load_profile();
+    }
+
+    fn load_profile(&mut self) {
+        self.file_profile = false;
+        self.pool_ready = false;
+        match read_settings(&self.settings) {
+            Ok(Profile::Pools(config)) => {
+                self.file_profile = true;
+                match self.pool.configured_from_file(&self.settings, &config) {
+                    Ok(_) => self.pool_ready = true,
+                    Err(error) => self.status = Some(error),
+                }
+            }
+            Ok(Profile::Legacy(settings)) => {
+                self.file_profile = false;
+                if self.endpoint.is_empty() && self.model.is_empty() {
+                    if let Some(connection) = settings.connections.into_iter().find(|item| {
+                        !item.endpoint.trim().is_empty() && !item.text_model.trim().is_empty()
+                    }) {
+                        self.endpoint = connection.endpoint;
+                        self.model = connection.text_model;
+                    }
+                }
+            }
+            Err(error) => self.status = Some(error),
+        }
     }
 
     pub fn prepare_selection(&mut self, source: String, chinese: bool, action: Action) {
@@ -130,45 +155,53 @@ impl ReadingAi {
         self.open = false;
     }
 
+    pub fn take_model_settings_request(&mut self) -> bool {
+        std::mem::take(&mut self.model_settings_requested)
+    }
+
     pub fn text_service(&self) -> Result<Arc<vm_ai::service::ComicService>, String> {
         self.pool
             .reading(&self.settings, &self.endpoint, &self.model, &self.key)
     }
 
-    fn target_label(&self) -> String {
-        if !self.file_profile || self.tab != Tab::Excerpt {
-            return if self.endpoint.trim().is_empty() {
-                self.model.clone()
-            } else {
-                format!("{} · {}", self.endpoint.trim(), self.model.trim())
-            };
-        }
+    fn excerpt_route(&self) -> (String, bool) {
+        let Some(status) = self.pool_ready.then(|| self.pool.status()).flatten() else {
+            return ("模型池尚未启动，请检查模型设置。".into(), false);
+        };
         let task = match self.action {
-            Action::Translate => "translate",
-            Action::Explain => "reply",
+            Action::Translate if status.task_bindings.contains_key("translate") => "translate",
+            Action::Explain | Action::Translate => "reply",
             Action::Summarize => "summary",
         };
-        let Some(status) = self.pool.status() else {
-            return "模型池尚未初始化".into();
-        };
         let Some(binding) = status.task_bindings.get(task) else {
-            return format!("未绑定任务 {task}");
+            return (format!("请为「{}」绑定模型池。", task_label(task)), false);
         };
-        let Some(model_id) = status
-            .pools
-            .get(&binding.pool)
-            .and_then(|pool| pool.0.first())
-        else {
-            return format!("模型池 {} 为空", binding.pool);
-        };
-        status
-            .models
-            .iter()
-            .find(|model| model.model_id == *model_id)
-            .map_or_else(
-                || model_id.clone(),
-                |model| format!("{} · {}", model.provider, model.model_name),
-            )
+        let (ready, cooling, total) = task_candidates(&status, task)
+            .filter(|model| model.capabilities.contains(&vm_ai::pool::Capability::Chat))
+            .fold((0, 0, 0), |(ready, cooling, total), model| {
+                (
+                    ready + usize::from(model.ready_keys > 0),
+                    cooling + usize::from(model.cooling_keys > 0),
+                    total + 1,
+                )
+            });
+        if total == 0 {
+            return (format!("请为「{}」绑定文本模型。", task_label(task)), false);
+        }
+        if ready == 0 && cooling == 0 {
+            return (
+                format!("「{}」没有可用密钥，请检查模型设置。", task_label(task)),
+                false,
+            );
+        }
+        (
+            format!(
+                "{} · {} · {ready}/{total} 个具备可用连接",
+                binding.pool,
+                strategy_label(binding.strategy)
+            ),
+            true,
+        )
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
@@ -293,8 +326,9 @@ impl ReadingAi {
                     tr(chinese, "生成朗读音频", "Generate speech"),
                 )
             } else if file_profile {
-                ui.small("模型池：已加载");
-                (true, tr(chinese, "发送", "Send"))
+                let (label, available) = self.excerpt_route();
+                ui.small(label);
+                (available, tr(chinese, "发送", "Send"))
             } else {
                 ui.label(tr(chinese, "文本模型", "Text model"));
                 ui.add(egui::TextEdit::singleline(&mut self.model).char_limit(256));
@@ -319,7 +353,9 @@ impl ReadingAi {
                 "选区预览：{preview}{}",
                 if truncated { "…" } else { "" }
             ));
-            ui.small(format!("目标服务 / 模型：{}", self.target_label()));
+            if self.tab == Tab::Excerpt && ui.button("模型与连接").clicked() {
+                self.model_settings_requested = true;
+            }
             egui::ScrollArea::vertical()
                 .id_salt("reading-ai-source")
                 .max_height(125.0)

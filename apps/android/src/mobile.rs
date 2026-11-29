@@ -41,7 +41,6 @@ enum Drawer {
     Marks,
     ShelfFilters,
     ManageBook,
-    ModelLibrary,
     Prompt,
     Memory,
     Translation,
@@ -972,13 +971,12 @@ impl Library {
                             .clicked();
                     } else {
                         let title = match tab {
-                            Drawer::Models => "模型池",
+                            Drawer::Models => "模型与连接",
                             Drawer::Assistant => "阅读 AI",
                             Drawer::Annotation => "批注",
                             Drawer::Marks => "本章批注与高亮",
                             Drawer::ShelfFilters => "筛选与排序",
                             Drawer::ManageBook => "书籍管理",
-                            Drawer::ModelLibrary => "模型库",
                             Drawer::Prompt => "提示词",
                             Drawer::Memory => "长期记忆",
                             Drawer::Translation => "翻译服务",
@@ -1206,14 +1204,25 @@ impl Library {
                 }
             }
             Drawer::Settings => self.reader_settings(ui),
-            Drawer::Models => self.models.configure(ui, &self.android, false),
-            Drawer::ModelLibrary => self.models.configure(ui, &self.android, true),
+            Drawer::Models => self.models.configure(ui, &self.android),
             Drawer::Translation => self.models.translation_settings(ui),
             Drawer::Prompt => self.models.prompt_settings(ui, &self.android, false),
             Drawer::Memory => self.models.prompt_settings(ui, &self.android, true),
             Drawer::WebSearch => self.models.web_search(ui, &self.android),
-            Drawer::Manga => self.models.manga(ui, &self.android),
+            Drawer::Manga => {
+                if self.models.manga(ui, &self.android) {
+                    self.drawer_parent = self.drawer;
+                    self.drawer = Some(Drawer::Models);
+                }
+            }
             Drawer::AutomaticManga => {
+                if mobile_ui::list_row(ui, "auto-models", "模型与连接", p.accent, p.accent_weak)
+                    .clicked()
+                {
+                    self.drawer_parent = self.drawer;
+                    self.drawer = Some(Drawer::Models);
+                    return;
+                }
                 let (layout, style) = self.models.manga_options();
                 self.automatic_manga
                     .show(ui, layout, style, || self.models.manga_service());
@@ -1309,8 +1318,7 @@ impl Library {
             (
                 "AI 引擎",
                 &[
-                    ("模型库", Drawer::ModelLibrary),
-                    ("模型池", Drawer::Models),
+                    ("模型与连接", Drawer::Models),
                     ("提示词", Drawer::Prompt),
                     ("长期记忆", Drawer::Memory),
                 ][..],
@@ -2074,8 +2082,10 @@ impl eframe::App for Library {
                 night: self.night,
                 contents: false,
                 compact: false,
+                nav_expanded: true,
                 font_size,
                 paper: paper.map(str::to_owned),
+                app_theme: None,
             },
             ctx.input(|input| !input.focused),
         );
