@@ -1,48 +1,50 @@
 # Velmira
 
-Velmira 是一个本地优先的小说与漫画阅读器。此仓库是使用 Rust、egui 和 SQLite 构建的新版重写，支持 Android、Linux、Windows 和 macOS。旧版见 [Velmira-old](https://github.com/sakucyber/Velmira-old)。
+English · [简体中文](README.zh-CN.md)
 
-本项目由 Codex 辅助完成。
+Velmira is a local-first reader for novels and comics. This repository contains the new version, rewritten in Rust with egui and SQLite. It supports Android, Linux, Windows, and macOS. The previous version is available at [Velmira-old](https://github.com/sakucyber/Velmira-old).
 
-[下载 0.1.0](https://github.com/sakucyber/Velmira/releases/tag/v0.1.0)。新版支持导入 TXT、EPUB 和 CBZ，在本机保存书库、阅读进度、书签与批注。
+This project was developed with assistance from Codex.
 
-AI 小说转漫画通过可配置的模型池调用文本与图像服务。设备配对使用一次性配对码和端到端加密信道，不依赖账号或云端业务服务器。
+[Download Velmira 0.1.0](https://github.com/sakucyber/Velmira/releases/tag/v0.1.0). Velmira imports TXT, EPUB, and CBZ files and keeps your library, reading progress, bookmarks, and annotations on your device.
 
-## 功能
+AI-assisted novel-to-comic conversion uses a configurable model pool to connect to text and image services. Device pairing uses a one-time code and an end-to-end encrypted channel. It works without an account or a cloud server.
 
-### 本地书库
+## Features
 
-- 导入 TXT、EPUB 和 CBZ，自动加入书架。
-- TXT 编码识别、书头清理、章节切分和段落索引。
-- EPUB 目录、正文、插图及安全资源引用。
-- CBZ 图片自然排序和按页阅读。
-- 封面、书名搜索、格式筛选、阅读状态筛选和排序。
-- 重命名、移出书架、恢复，以及重新导入时恢复原有记录。
+### Local library
 
-### 小说阅读
+- Import TXT, EPUB, and CBZ files directly into your library.
+- Detect TXT encodings, remove front matter, split chapters, and index paragraphs.
+- Display EPUB tables of contents, text, and illustrations, with safe handling of resource references.
+- Sort CBZ images in natural filename order and read them page by page.
+- Browse covers, search by title, filter by format and reading status, and sort books.
+- Rename, remove, and restore books. Reimporting a book restores its previous records.
 
-- 分页阅读、目录跳转、全文检索和精确进度恢复。
-- 纸色、浅色和深色阅读主题，字号连续调整。
-- 键盘翻页、点击翻页和触摸滑动。
-- 书签管理、四色高亮、文字笔记、编辑和删除。
-- EPUB 正文插图与章节锚点。
+### Novel reader
 
-### 漫画阅读
+- Page through text, jump to chapters, search the full text, and resume at your last reading position.
+- Choose paper, light, or dark themes and adjust the font size.
+- Turn pages with the keyboard, clicks, or touch gestures.
+- Manage bookmarks, highlight text in four colors, and edit or delete notes.
+- View inline EPUB illustrations and follow chapter anchors.
 
-- 适页和适宽两种视图。
-- 页面切换、缩放滚动和独立阅读进度。
-- 支持打开由 Velmira 导出的 CBZ 项目文件。
+### Comic reader
 
-### AI 小说转漫画
+- Fit the page or fit its width to the reader.
+- Navigate pages, zoom and scroll, and track comic reading progress separately.
+- Open CBZ projects exported from Velmira.
 
-- 从当前正文生成 2–6 格分镜。
-- 每格包含画面描述和原文引用，生成前可检查与修改。
-- 文本模型生成分镜，图像模型生成漫画页。
-- 支持多个模型连接、顺序降级、轮询和随机调度。
-- 支持 RPM、并发限制、重试、冷却和故障转移。
-- 导出 CBZ 并重新加入本地书库。
+### AI-assisted novel-to-comic conversion
 
-在「模型与连接」中配置提供商、模型池和任务路由。模型池配置位于应用数据目录的 `ai-model-pool.json`。配置文件保存密钥引用。Windows 支持用系统凭据保护在应用中填写的密钥。以下为仍可读取的旧版连接格式。
+- Create a storyboard of 2–6 panels from the current passage.
+- Review and edit each panel's visual description and source quotation before generating images.
+- Use text models to draft storyboards and image models to generate comic pages.
+- Use multiple model connections with ordered failover, round-robin selection, or random selection.
+- Configure requests per minute (RPM), concurrency limits, retries, cooldowns, and failover.
+- Export comics as CBZ and import them into the local library.
+
+Configure providers, model pools, and task routing in Models & Connections. Model pool settings are stored in `ai-model-pool.json` in the application data directory. This file stores references to API keys. On Windows, the app can protect keys entered in the interface using the Windows Data Protection API (DPAPI). Velmira can still read the following legacy connection format.
 
 ```json
 {
@@ -59,75 +61,65 @@ AI 小说转漫画通过可配置的模型池调用文本与图像服务。设�
 }
 ```
 
-`strategy` 可选：
+Choose one of these values for `strategy`.
 
-- `ordered`：按连接顺序故障转移。
-- `round_robin`：在可用连接之间轮询。
-- `random`：随机选择可用连接。
+- `ordered` tries connections in order and moves to the next on failure.
+- `round_robin` cycles through available connections.
+- `random` chooses an available connection at random.
 
-服务地址必须使用 HTTPS，或指向本机的 HTTP 地址。
+Endpoints must use HTTPS. HTTP is supported for local endpoints.
 
-### 设备配对
+### Device pairing
 
-公开版本提供命令行设备配对入口：
+The desktop release supports device pairing from the command line.
 
 ```sh
-# 接收端
+# Receiving device
 velmira-native --pair-listen 0.0.0.0:7878
 
-# 连接端
+# Connecting device
 velmira-native --pair-connect 192.168.1.10:7878
 
-# 查看或撤销已配对设备
+# List or remove paired devices
 velmira-native --paired-devices
 velmira-native --unpair-device DEVICE_ID
 ```
 
-配对使用 6 位一次性配对码。配对后的数据传输使用 Noise 协议加密，信任信息保存在本机。
+Pairing uses a six-digit, one-time code. Paired devices exchange data over an encrypted Noise channel and store trust information locally.
 
-### 更新检查
+### Update checks
 
-应用可检查 GitHub Release，并验证目标平台安装包的发布信息与下载完整性。更新不会修改书库或阅读记录。
+The app checks GitHub Releases and verifies the release metadata and download integrity of the installer for your platform. Updates preserve your library and reading records.
 
-## 构建
+## Build
 
-要求 Rust 1.88 或更高版本。
+Building from source requires Rust 1.88 or later.
 
 ```sh
 cargo build --release --locked -p velmira-native
 cargo test --workspace --locked
 ```
 
-Windows 产物：
+On Windows, the executable is `target/release/velmira-native.exe`. On Linux and macOS, it is `target/release/velmira-native`.
 
-```text
-target/release/velmira-native.exe
-```
+Linux builds in CI use `libgl1-mesa-dev`, `libegl1-mesa-dev`, `libxkbcommon-dev`, `libx11-dev`, and `libwayland-dev`. File dialogs use `xdg-desktop-portal`.
 
-Linux 和 macOS 产物：
-
-```text
-target/release/velmira-native
-```
-
-Linux 构建需要 GTK 3、WebKitGTK 4.1 和相应的 X11/Wayland 开发库；文件对话框依赖 xdg-desktop-portal。
-
-## 运行
+## Run
 
 ```sh
-# 使用系统应用数据目录
+# Use the system application data directory
 cargo run --release --locked -p velmira-native
 
-# 指定独立数据目录
+# Use a separate data directory
 cargo run --release --locked -p velmira-native -- --data-dir ./data
 
-# 启动时导入一本书
+# Import a book at startup
 cargo run --release --locked -p velmira-native -- --import ./book.epub
 ```
 
-把 `portable.txt` 放在可执行文件旁边，或在可执行文件目录创建 `data/` 后，应用会自动使用该目录作为便携数据目录。
+Place `portable.txt` next to the executable or create a `data/` directory there to store app data in the `data/` directory next to the executable.
 
-主要命令行参数：
+Common command-line options include the following.
 
 ```text
 --data-dir PATH
@@ -140,34 +132,34 @@ cargo run --release --locked -p velmira-native -- --import ./book.epub
 --unpair-device ID
 ```
 
-## 数据与隐私
+## Data and privacy
 
-- 书籍、阅读记录、模型配置和配对信息默认只保存在本机。
-- 生成分镜时会向配置的文本服务发送选定正文。
-- 生成漫画时只发送分镜画面描述和模型请求。
-- 应用不内置书籍内容，也不会上传整座书库。
-- 清除应用数据或卸载应用会删除本地书库，请自行备份重要文件。
+- By default, books, reading records, model settings, and pairing information are stored locally.
+- Storyboard generation sends the selected passage to the configured text service.
+- Comic generation sends the panel descriptions and model request to the configured image service.
+- The app ships without books and never uploads your entire library.
+- Clearing application data or uninstalling the app can remove the local library. Back up important files.
 
-## 项目结构
+## Project structure
 
 ```text
-apps/desktop/          原生桌面应用、阅读器、漫画生成与更新界面
-apps/android/          原生 Android 阅读器、模型配置与设备同步
-crates/vm-ai/          文本/图像请求、模型池和故障转移
-crates/vm-core/        书籍、章节、段落和定位等核心模型
-crates/vm-format/      TXT、EPUB、CBZ 解析
-crates/vm-media/       封面生成与图片解码
-crates/vm-store/       SQLite 书库、进度、书签、批注和漫画归档
-crates/vm-sync/        配对、加密信道和同步协议
-crates/vm-text/        分页、排版和阅读位置计算
-crates/vm-update/      Release 检查和安装包下载验证
-scripts/               原生打包脚本
+apps/desktop/          Native desktop app, readers, comic generation, and updates
+apps/android/          Native Android readers, model settings, and device sync
+crates/vm-ai/          Text and image requests, model pools, and failover
+crates/vm-core/        Core models for books, chapters, paragraphs, and locations
+crates/vm-format/      TXT, EPUB, and CBZ parsing
+crates/vm-media/       Cover generation and image decoding
+crates/vm-store/       SQLite library, reading progress, annotations, and comic archives
+crates/vm-sync/        Device pairing, encrypted channels, and the sync protocol
+crates/vm-text/        Pagination, text layout, and reading positions
+crates/vm-update/      Release checks and installer download verification
+scripts/               Native packaging scripts
 ```
 
-## 当前状态
+## Current status
 
-桌面端可在小说阅读页打开漫画项目，并在「小说转漫剧」中导出带字幕的竖屏 MP4。MP4 导出需要外部 FFmpeg。
+In the desktop app, you can open comic projects from the novel reader and export vertical MP4 comic dramas with subtitles. MP4 export requires an external FFmpeg installation.
 
-## 许可证
+## License
 
-MIT，见 [LICENSE](LICENSE)。
+MIT. See [LICENSE](LICENSE).
