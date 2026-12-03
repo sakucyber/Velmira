@@ -182,6 +182,8 @@ crates/vm-update/      Release checks and installer download verification
 scripts/               Native packaging scripts
 ```
 
+See how pagination, device pairing, and model routing work. [Architecture](docs/architecture.md) · [Roadmap](docs/ROADMAP.md)
+
 ## Feedback
 
 Use Discussions for questions or to share a project. Use Issues for reproducible bugs and feature requests. [Discussions](https://github.com/sakucyber/Velmira/discussions) · [Open an issue](https://github.com/sakucyber/Velmira/issues/new/choose)

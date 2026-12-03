@@ -192,6 +192,8 @@ crates/vm-update/      Release 检查和安装包下载验证
 scripts/               原生打包脚本
 ```
 
+排版、设备配对和模型路由的实现见架构文档，旧版功能的跟进情况见路线图。[架构说明](docs/architecture.md) · [路线图](docs/ROADMAP.md)
+
 ## 反馈
 
 可以在 Discussions 提问或分享作品，在 Issues 报告可复现问题或提交功能建议。[讨论区](https://github.com/sakucyber/Velmira/discussions) · [提交反馈](https://github.com/sakucyber/Velmira/issues/new/choose)
