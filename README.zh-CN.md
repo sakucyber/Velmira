@@ -2,13 +2,26 @@
 
 [English](README.md) · 简体中文
 
-Velmira 是一个本地优先的小说与漫画阅读器。此仓库是使用 Rust、egui 和 SQLite 构建的新版重写，支持 Android、Linux、Windows 和 macOS。旧版见 [Velmira-old](https://github.com/sakucyber/Velmira-old)。
+Velmira 是本地优先的小说与漫画阅读器，支持 TXT、EPUB 和 CBZ。桌面端可把小说片段转成可编辑的分镜、漫画页或带字幕的竖屏 MP4。
+
+[![带中英字幕的 15 秒漫剧样片](docs/media/rainy-station.gif)](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-motion-comic-demo.mp4)
+
+**[下载 Velmira](https://github.com/sakucyber/Velmira/releases/latest)** · [观看漫剧样片](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-motion-comic-demo.mp4)
+
+[![原生 Rust 构建检查](https://github.com/sakucyber/Velmira/actions/workflows/native-check.yml/badge.svg?branch=main)](https://github.com/sakucyber/Velmira/actions/workflows/native-check.yml) [![GitHub 发布版本](https://img.shields.io/github/v/release/sakucyber/Velmira)](https://github.com/sakucyber/Velmira/releases/latest) [![MIT 许可证](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![平台](https://img.shields.io/badge/platforms-Android%20%7C%20Linux%20%7C%20Windows%20%7C%20macOS-445a72)](https://github.com/sakucyber/Velmira/releases/latest)
+
+样片使用原创测试短篇和预设分镜。底图由本机 ComfyUI 调用 MOSS 生成，视频取自漫画页中的三个裁切镜头，演示 Velmira 的字幕合成与竖屏导出。[查看漫画页](docs/media/rainy-station.webp)
+
+0.1.0 是使用 Rust、egui 和 SQLite 重写后的首个原生版本。旧版 Python 和 WebView 版本见 [Velmira-old](https://github.com/sakucyber/Velmira-old)。[版本历史与迁移说明](CHANGELOG.md)
 
 本项目由 Codex 辅助完成。
 
-[下载 0.1.0](https://github.com/sakucyber/Velmira/releases/tag/v0.1.0)。新版支持导入 TXT、EPUB 和 CBZ，在本机保存书库、阅读进度、书签与批注。
+## 阅读与创作
 
-AI 小说转漫画通过可配置的模型池调用文本与图像服务。设备配对使用一次性配对码和端到端加密信道，不依赖账号或云端业务服务器。
+- 本地管理书库、全文检索、保存书签与批注，无需注册账号即可配对设备。
+- 自选文本和图像服务，图像生成可连接本机 ComfyUI 工作流。在模型池中配置任务路由、限流和故障转移。
+- 在桌面阅读页生成、编辑分镜，出图后导出 CBZ。也可用桌面的「小说转漫剧」编辑镜头与字幕，并通过外部 FFmpeg 导出竖屏 MP4。
+- 桌面端和 Android 都支持接续未完成的章节转漫画任务。桌面还可用 Agent CLI 批量出图与导出 CBZ。[桌面命令](#桌面端自动化)
 
 ## 功能
 
@@ -142,6 +155,19 @@ cargo run --release --locked -p velmira-native -- --import ./book.epub
 --unpair-device ID
 ```
 
+### 桌面端自动化
+
+在「模型与连接」中配置分镜和出图任务，然后用 Agent CLI 查找书籍 ID 并启动任务。章节索引从 0 开始，待任务完成后即可导出。
+
+```sh
+velmira-native agent books
+velmira-native agent manga run --book BOOK_ID --first 0 --last 2 --pages 1
+velmira-native agent manga status --book BOOK_ID
+velmira-native agent manga export --book BOOK_ID --output novel-comic.cbz
+```
+
+CLI 以 JSON 输出结果。用 `agent manga pause --book BOOK_ID` 暂停后，先用 `agent manga resume --book BOOK_ID` 解除暂停，再用 `agent manga run --book BOOK_ID` 继续已保存的计划。
+
 ## 数据与隐私
 
 - 书籍、阅读记录、模型配置和配对信息默认只保存在本机。
@@ -166,9 +192,9 @@ crates/vm-update/      Release 检查和安装包下载验证
 scripts/               原生打包脚本
 ```
 
-## 当前状态
+## 反馈
 
-桌面端可在小说阅读页打开漫画项目，并在「小说转漫剧」中导出带字幕的竖屏 MP4。MP4 导出需要外部 FFmpeg。
+可以在 Discussions 提问或分享作品，在 Issues 报告可复现问题或提交功能建议。[讨论区](https://github.com/sakucyber/Velmira/discussions) · [提交反馈](https://github.com/sakucyber/Velmira/issues/new/choose)
 
 ## 许可证
 

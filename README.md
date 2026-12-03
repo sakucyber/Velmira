@@ -2,13 +2,26 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Velmira is a local-first reader for novels and comics. This repository contains the new version, rewritten in Rust with egui and SQLite. It supports Android, Linux, Windows, and macOS. The previous version is available at [Velmira-old](https://github.com/sakucyber/Velmira-old).
+Velmira is a local-first reader for TXT, EPUB, and CBZ. On desktop, turn a novel excerpt into an editable storyboard, comic pages, or a subtitled vertical MP4.
+
+[![A 15-second motion comic with English and Chinese subtitles](docs/media/rainy-station.gif)](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-motion-comic-demo.mp4)
+
+**[Download Velmira](https://github.com/sakucyber/Velmira/releases/latest)** · [Watch the motion-comic sample](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-motion-comic-demo.mp4)
+
+[![Native Rust checks](https://github.com/sakucyber/Velmira/actions/workflows/native-check.yml/badge.svg?branch=main)](https://github.com/sakucyber/Velmira/actions/workflows/native-check.yml) [![GitHub release](https://img.shields.io/github/v/release/sakucyber/Velmira)](https://github.com/sakucyber/Velmira/releases/latest) [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Android%20%7C%20Linux%20%7C%20Windows%20%7C%20macOS-445a72)](https://github.com/sakucyber/Velmira/releases/latest)
+
+The sample uses an original test excerpt, a prepared storyboard, MOSS artwork generated through local ComfyUI, and Velmira's MP4 exporter. The video uses crops of the comic page to demonstrate subtitles and vertical export. [View the comic page](docs/media/rainy-station.webp)
+
+Version 0.1.0 starts the native release series, rewritten in Rust with egui and SQLite. The Python and WebView release series remains available at [Velmira-old](https://github.com/sakucyber/Velmira-old). [Version history and migration notes](CHANGELOG.md)
 
 This project was developed with assistance from Codex.
 
-[Download Velmira 0.1.0](https://github.com/sakucyber/Velmira/releases/tag/v0.1.0). Velmira imports TXT, EPUB, and CBZ files and keeps your library, reading progress, bookmarks, and annotations on your device.
+## Read and create
 
-AI-assisted novel-to-comic conversion uses a configurable model pool to connect to text and image services. Device pairing uses a one-time code and an end-to-end encrypted channel. It works without an account or a cloud server.
+- Read and search your library locally, keep bookmarks and annotations, and pair devices without an account.
+- Connect your own text and image providers, including a local ComfyUI workflow for image generation. Configure task routing, rate limits, and failover in the model pool.
+- Generate an editable storyboard in the desktop reader, render comic pages, and export them as CBZ. Use the desktop motion-comic studio to edit shots and subtitles and export vertical MP4 with external FFmpeg.
+- Resume chapter-to-comic jobs on desktop or Android. On desktop, the Agent CLI supports scripted batch generation and CBZ export. [Desktop commands](#desktop-automation)
 
 ## Features
 
@@ -132,6 +145,19 @@ Common command-line options include the following.
 --unpair-device ID
 ```
 
+### Desktop automation
+
+Configure text and image tasks in Models & Connections, then use the Agent CLI to find the book ID and run a resumable job. Chapter indices are zero-based. Export once the job reports completion.
+
+```sh
+velmira-native agent books
+velmira-native agent manga run --book BOOK_ID --first 0 --last 2 --pages 1
+velmira-native agent manga status --book BOOK_ID
+velmira-native agent manga export --book BOOK_ID --output novel-comic.cbz
+```
+
+The CLI emits JSON. To continue after `agent manga pause --book BOOK_ID`, clear the pause flag with `agent manga resume --book BOOK_ID` and run the saved plan again with `agent manga run --book BOOK_ID`.
+
 ## Data and privacy
 
 - By default, books, reading records, model settings, and pairing information are stored locally.
@@ -156,9 +182,9 @@ crates/vm-update/      Release checks and installer download verification
 scripts/               Native packaging scripts
 ```
 
-## Current status
+## Feedback
 
-In the desktop app, you can open comic projects from the novel reader and export vertical MP4 comic dramas with subtitles. MP4 export requires an external FFmpeg installation.
+Use Discussions for questions or to share a project. Use Issues for reproducible bugs and feature requests. [Discussions](https://github.com/sakucyber/Velmira/discussions) · [Open an issue](https://github.com/sakucyber/Velmira/issues/new/choose)
 
 ## License
 

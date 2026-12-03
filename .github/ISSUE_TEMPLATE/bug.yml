@@ -1,0 +1,29 @@
+name: Bug report / 问题报告
+description: Report a reproducible problem in the Rust edition.
+title: "[Bug] "
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: Velmira version and platform / 版本和平台
+      placeholder: "0.1.0, Windows 11 x64 portable ZIP"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      description: Include the affected screen and book format, or the model provider type for generation issues.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior / 预期和实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Screenshots or error messages / 截图或报错
+      description: Remove API keys, pairing codes, and private book content before posting.
