@@ -4,13 +4,9 @@
 
 Velmira 是本地优先的小说与漫画阅读器，支持 TXT、EPUB 和 CBZ。桌面端可把小说片段转成可编辑的分镜、漫画页或带字幕的竖屏 MP4。
 
-[![从原创短篇、自动分镜到竖屏漫剧的 30 秒演示](docs/media/rainy-station-auto.gif)](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-automatic-motion-comic-workflow.mp4)
-
-**[下载 Velmira](https://github.com/sakucyber/Velmira/releases/latest)** · [观看 30 秒流程演示](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-automatic-motion-comic-workflow.mp4)
+**[下载 Velmira](https://github.com/sakucyber/Velmira/releases/latest)**
 
 [![原生 Rust 构建检查](https://github.com/sakucyber/Velmira/actions/workflows/native-check.yml/badge.svg?branch=main)](https://github.com/sakucyber/Velmira/actions/workflows/native-check.yml) [![GitHub 发布版本](https://img.shields.io/github/v/release/sakucyber/Velmira)](https://github.com/sakucyber/Velmira/releases/latest) [![MIT 许可证](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![平台](https://img.shields.io/badge/platforms-Android%20%7C%20Linux%20%7C%20Windows%20%7C%20macOS-445a72)](https://github.com/sakucyber/Velmira/releases/latest)
-
-Velmira 使用本地 Qwen 模型为原创短篇生成六格分镜，再通过本机 ComfyUI 调用 MOSS 生成五格漫画页。演示中的镜头由人工裁切，字幕取自原文并手动安排时长，最终由 Velmira 导出视频。[查看漫画页](docs/media/rainy-station-auto.webp)
 
 0.1.0 是使用 Rust、egui 和 SQLite 重写后的首个原生版本。旧版 Python 和 WebView 版本见 [Velmira-old](https://github.com/sakucyber/Velmira-old)。[版本历史与迁移说明](CHANGELOG.md)
 
@@ -22,18 +18,6 @@ Velmira 使用本地 Qwen 模型为原创短篇生成六格分镜，再通过本
 - 自选文本和图像服务，图像生成可连接本机 ComfyUI 工作流。在模型池中配置任务路由、限流和故障转移。
 - 在桌面阅读页生成、编辑分镜，出图后导出 CBZ。也可用桌面的「小说转漫剧」编辑镜头与字幕，并通过外部 FFmpeg 导出竖屏 MP4。
 - 桌面端和 Android 都支持接续未完成的章节转漫画任务。桌面还可用 Agent CLI 批量出图与导出 CBZ。[桌面命令](#桌面端自动化)
-
-## 阅读器与漫画工具对比
-
-| 工具 | 适用场景 | 官方资料 |
-| --- | --- | --- |
-| Velmira | 本地书库与免账号设备配对，桌面端支持分镜、CBZ 和竖屏 MP4 导出。可自选模型服务，并通过 Agent CLI 批量生成漫画。 | [桌面端自动化](#桌面端自动化) |
-| Readest | 在桌面、移动端和网页上阅读多种格式的电子书，同步书籍和批注。 | [Readest](https://github.com/readest/readest#features) |
-| Koodo Reader | 阅读多种格式的电子书，通过 WebDAV 等存储服务导入和备份书库。 | [Koodo Reader](https://github.com/koodo-reader/koodo-reader#features) |
-| KOReader | 在 Kindle、Kobo 等墨水屏设备上阅读，支持 PDF 重排及适配墨水屏的界面。 | [KOReader](https://github.com/koreader/koreader) |
-| 在线 AI 漫画编辑器 | 在浏览器中创作、编辑漫画页，使用内置的分格和对话气泡工具。 | [Anifusion](https://anifusion.ai/) |
-
-Velmira 将书库存储在本机。生成漫画时，选定正文会发送给配置好的文本服务，生成的分镜画面描述会发送给配置好的图像服务。[数据与隐私](#数据与隐私)
 
 ## 功能
 

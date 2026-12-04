@@ -4,13 +4,9 @@ English · [简体中文](README.zh-CN.md)
 
 Velmira is a local-first reader for TXT, EPUB, and CBZ. On desktop, turn a novel excerpt into an editable storyboard, comic pages, or a subtitled vertical MP4.
 
-[![A 30-second demo of an original excerpt, an automatic storyboard, and the resulting motion comic](docs/media/rainy-station-auto.gif)](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-automatic-motion-comic-workflow.mp4)
-
-**[Download Velmira](https://github.com/sakucyber/Velmira/releases/latest)** · [Watch the 30-second workflow](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-automatic-motion-comic-workflow.mp4)
+**[Download Velmira](https://github.com/sakucyber/Velmira/releases/latest)**
 
 [![Native Rust checks](https://github.com/sakucyber/Velmira/actions/workflows/native-check.yml/badge.svg?branch=main)](https://github.com/sakucyber/Velmira/actions/workflows/native-check.yml) [![GitHub release](https://img.shields.io/github/v/release/sakucyber/Velmira)](https://github.com/sakucyber/Velmira/releases/latest) [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Android%20%7C%20Linux%20%7C%20Windows%20%7C%20macOS-445a72)](https://github.com/sakucyber/Velmira/releases/latest)
-
-Velmira used a local Qwen model to turn an original excerpt into a six-panel storyboard. MOSS generated a five-panel page through local ComfyUI. The demo uses manually cropped shots and timed captions drawn from the excerpt, then exports the video with Velmira. [View the comic page](docs/media/rainy-station-auto.webp)
 
 Version 0.1.0 starts the native release series, rewritten in Rust with egui and SQLite. The Python and WebView release series remains available at [Velmira-old](https://github.com/sakucyber/Velmira-old). [Version history and migration notes](CHANGELOG.md)
 
@@ -22,18 +18,6 @@ This project was developed with assistance from Codex.
 - Connect your own text and image providers, including a local ComfyUI workflow for image generation. Configure task routing, rate limits, and failover in the model pool.
 - Generate an editable storyboard in the desktop reader, render comic pages, and export them as CBZ. Use the desktop motion-comic studio to edit shots and subtitles and export vertical MP4 with external FFmpeg.
 - Resume chapter-to-comic jobs on desktop or Android. On desktop, the Agent CLI supports scripted batch generation and CBZ export. [Desktop commands](#desktop-automation)
-
-## Compare readers and comic tools
-
-| Tool | Choose it for | Official source |
-| --- | --- | --- |
-| Velmira | A local library and account-free device pairing, plus desktop storyboards, CBZ, and vertical MP4 export. Bring your own model providers and automate comic generation with the Agent CLI. | [Desktop automation](#desktop-automation) |
-| Readest | Reading across desktop, mobile, and the web, with broad format support and book and annotation sync. | [Readest](https://github.com/readest/readest#features) |
-| Koodo Reader | Reading across formats, with library import and backup through storage services such as WebDAV. | [Koodo Reader](https://github.com/koodo-reader/koodo-reader#features) |
-| KOReader | Reading on e-ink devices such as Kindle and Kobo, with PDF reflow and an interface tailored to e-ink. | [KOReader](https://github.com/koreader/koreader) |
-| Online AI comic editors | Creating and editing comic pages in a browser, with tools for layouts and speech bubbles. | [Anifusion](https://anifusion.ai/) |
-
-Velmira stores your library locally. Comic generation sends the selected passage to your configured text service and the resulting panel descriptions to your configured image service. [Data and privacy](#data-and-privacy)
 
 ## Features
 
