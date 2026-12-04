@@ -4,13 +4,13 @@ English · [简体中文](README.zh-CN.md)
 
 Velmira is a local-first reader for TXT, EPUB, and CBZ. On desktop, turn a novel excerpt into an editable storyboard, comic pages, or a subtitled vertical MP4.
 
-[![A 15-second motion comic with English and Chinese subtitles](docs/media/rainy-station.gif)](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-motion-comic-demo.mp4)
+[![A 30-second demo of an original excerpt, an automatic storyboard, and the resulting motion comic](docs/media/rainy-station-auto.gif)](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-automatic-motion-comic-workflow.mp4)
 
-**[Download Velmira](https://github.com/sakucyber/Velmira/releases/latest)** · [Watch the motion-comic sample](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-motion-comic-demo.mp4)
+**[Download Velmira](https://github.com/sakucyber/Velmira/releases/latest)** · [Watch the 30-second workflow](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-automatic-motion-comic-workflow.mp4)
 
 [![Native Rust checks](https://github.com/sakucyber/Velmira/actions/workflows/native-check.yml/badge.svg?branch=main)](https://github.com/sakucyber/Velmira/actions/workflows/native-check.yml) [![GitHub release](https://img.shields.io/github/v/release/sakucyber/Velmira)](https://github.com/sakucyber/Velmira/releases/latest) [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Android%20%7C%20Linux%20%7C%20Windows%20%7C%20macOS-445a72)](https://github.com/sakucyber/Velmira/releases/latest)
 
-The sample uses an original test excerpt, a prepared storyboard, MOSS artwork generated through local ComfyUI, and Velmira's MP4 exporter. The video uses crops of the comic page to demonstrate subtitles and vertical export. [View the comic page](docs/media/rainy-station.webp)
+Velmira used a local Qwen model to turn an original excerpt into a six-panel storyboard. MOSS generated a five-panel page through local ComfyUI. The demo uses manually cropped shots and timed captions drawn from the excerpt, then exports the video with Velmira. [View the comic page](docs/media/rainy-station-auto.webp)
 
 Version 0.1.0 starts the native release series, rewritten in Rust with egui and SQLite. The Python and WebView release series remains available at [Velmira-old](https://github.com/sakucyber/Velmira-old). [Version history and migration notes](CHANGELOG.md)
 

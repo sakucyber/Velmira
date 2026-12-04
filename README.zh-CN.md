@@ -4,13 +4,13 @@
 
 Velmira 是本地优先的小说与漫画阅读器，支持 TXT、EPUB 和 CBZ。桌面端可把小说片段转成可编辑的分镜、漫画页或带字幕的竖屏 MP4。
 
-[![带中英字幕的 15 秒漫剧样片](docs/media/rainy-station.gif)](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-motion-comic-demo.mp4)
+[![从原创短篇、自动分镜到竖屏漫剧的 30 秒演示](docs/media/rainy-station-auto.gif)](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-automatic-motion-comic-workflow.mp4)
 
-**[下载 Velmira](https://github.com/sakucyber/Velmira/releases/latest)** · [观看漫剧样片](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-motion-comic-demo.mp4)
+**[下载 Velmira](https://github.com/sakucyber/Velmira/releases/latest)** · [观看 30 秒流程演示](https://github.com/sakucyber/Velmira/releases/download/v0.1.0/Velmira-automatic-motion-comic-workflow.mp4)
 
 [![原生 Rust 构建检查](https://github.com/sakucyber/Velmira/actions/workflows/native-check.yml/badge.svg?branch=main)](https://github.com/sakucyber/Velmira/actions/workflows/native-check.yml) [![GitHub 发布版本](https://img.shields.io/github/v/release/sakucyber/Velmira)](https://github.com/sakucyber/Velmira/releases/latest) [![MIT 许可证](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![平台](https://img.shields.io/badge/platforms-Android%20%7C%20Linux%20%7C%20Windows%20%7C%20macOS-445a72)](https://github.com/sakucyber/Velmira/releases/latest)
 
-样片使用原创测试短篇和预设分镜。底图由本机 ComfyUI 调用 MOSS 生成，视频取自漫画页中的三个裁切镜头，演示 Velmira 的字幕合成与竖屏导出。[查看漫画页](docs/media/rainy-station.webp)
+Velmira 使用本地 Qwen 模型为原创短篇生成六格分镜，再通过本机 ComfyUI 调用 MOSS 生成五格漫画页。演示中的镜头由人工裁切，字幕取自原文并手动安排时长，最终由 Velmira 导出视频。[查看漫画页](docs/media/rainy-station-auto.webp)
 
 0.1.0 是使用 Rust、egui 和 SQLite 重写后的首个原生版本。旧版 Python 和 WebView 版本见 [Velmira-old](https://github.com/sakucyber/Velmira-old)。[版本历史与迁移说明](CHANGELOG.md)
 
