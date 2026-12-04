@@ -270,6 +270,7 @@ impl Library {
                     let sent = match result {
                         Ok(ImportBook::Text(book)) => self.send(Command::InsertBook { book }),
                         Ok(ImportBook::Epub(path)) => self.send(Command::ImportEpub { path }),
+                        Ok(ImportBook::Fb2(path)) => self.send(Command::ImportFb2 { path }),
                         Ok(ImportBook::Comic(path)) => self.send(Command::ImportCbz { path }),
                         Err(error) => {
                             self.notice = Some(error);
@@ -600,7 +601,10 @@ impl Library {
             } else if self.shelf_filter != ShelfFilter::default() {
                 ("没有匹配结果", "试试清除筛选或更换关键词。")
             } else {
-                ("书架还是空的", "导入 TXT、EPUB 或 CBZ，在本机离线阅读。")
+                (
+                    "书架还是空的",
+                    "导入 TXT、EPUB、FB2 或 CBZ，在本机离线阅读。",
+                )
             };
             ui.add_space(18.0);
             crate::ui::empty_state(ui, p, title, message);
@@ -706,6 +710,7 @@ impl Library {
                 (None, "全部"),
                 (Some(BookFormat::Txt), "TXT"),
                 (Some(BookFormat::Epub), "EPUB"),
+                (Some(BookFormat::Fb2), "FB2"),
                 (Some(BookFormat::Cbz), "CBZ"),
             ] {
                 ui.selectable_value(&mut self.shelf_filter.format, value, label);

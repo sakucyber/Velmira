@@ -298,7 +298,7 @@ public final class MainActivity extends NativeActivity {
 
     private void openDocumentPicker() {
         try {
-            // Providers report EPUB and CBZ under inconsistent MIME types.
+            // Providers report some book formats under inconsistent MIME types.
             Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -391,13 +391,13 @@ public final class MainActivity extends NativeActivity {
         if (extension == null) {
             extension = extensionFromMimeType(resolver.getType(uri));
             if (extension == null) {
-                throw new IOException("Select a TXT, EPUB, or CBZ file.");
+                throw new IOException("Select a TXT, EPUB, FB2, or CBZ file.");
             }
         } else {
             stem = displayName.substring(0, displayName.length() - extension.length() - 1);
         }
         // Match the limits in the Rust importers.
-        long limitMiB = extension.equals("txt") ? 64 : 512;
+        long limitMiB = extension.equals("txt") || extension.equals("fb2") ? 64 : 512;
         long limit = limitMiB * MIB;
 
         File inbox = new File(getCacheDir(), "book-imports");
@@ -461,7 +461,7 @@ public final class MainActivity extends NativeActivity {
     private static String extensionFromName(String name) {
         if (name != null) {
             String lower = name.toLowerCase(Locale.ROOT);
-            for (String extension : new String[]{"txt", "epub", "cbz"}) {
+            for (String extension : new String[]{"txt", "epub", "fb2", "cbz"}) {
                 if (lower.endsWith("." + extension)) {
                     return extension;
                 }
@@ -477,6 +477,8 @@ public final class MainActivity extends NativeActivity {
         switch (mimeType.toLowerCase(Locale.ROOT)) {
             case "text/plain": return "txt";
             case "application/epub+zip": return "epub";
+            case "application/fb2":
+            case "application/x-fictionbook+xml": return "fb2";
             case "application/vnd.comicbook+zip":
             case "application/x-cbz": return "cbz";
             default: return null;

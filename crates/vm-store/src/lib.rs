@@ -129,6 +129,9 @@ pub enum Command {
     ImportEpub {
         path: PathBuf,
     },
+    ImportFb2 {
+        path: PathBuf,
+    },
     ImportCbz {
         path: PathBuf,
     },
@@ -227,6 +230,7 @@ impl Command {
             Self::InsertBook { .. }
             | Self::InsertEpub { .. }
             | Self::ImportEpub { .. }
+            | Self::ImportFb2 { .. }
             | Self::ImportCbz { .. } => "insert_book",
             Self::ReadCover { .. } => "read_cover",
             Self::ListIllustrations { .. } => "list_illustrations",
@@ -497,6 +501,10 @@ fn handle(
             let (book, duplicate) = covers::import_epub(db, &path)?;
             Event::BookInserted { book, duplicate }
         }
+        Command::ImportFb2 { path } => {
+            let (book, duplicate) = covers::import_fb2(db, &path)?;
+            Event::BookInserted { book, duplicate }
+        }
         Command::ImportCbz { path } => {
             let (book, duplicate) = comics::import(db, blobs, &path)?;
             Event::BookInserted { book, duplicate }
@@ -687,4 +695,123 @@ fn handle(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, time::Duration};
+
+    use super::*;
+
+    #[test]
+    fn upgrades_a_v6_library_and_imports_fb2_through_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("velmira.db");
+        let mut db = rusqlite::Connection::open(&db_path).unwrap();
+        for migration in [
+            include_str!("../migrations/0001_init.sql"),
+            include_str!("../migrations/0002_annotation_revision.sql"),
+            include_str!("../migrations/0003_comic_archive.sql"),
+            include_str!("../migrations/0004_cover.sql"),
+            include_str!("../migrations/0005_epub_illustrations.sql"),
+            include_str!("../migrations/0006_sync.sql"),
+        ] {
+            db.execute_batch(migration).unwrap();
+        }
+        db.pragma_update(None, "user_version", 6).unwrap();
+        let text = vm_format::parse_txt(b"Existing text survives the upgrade.", "old.txt").unwrap();
+        let (old_book, _) = database::insert_text(&mut db, text, BookFormat::Txt, None).unwrap();
+        let location = Loc {
+            off: 2,
+            ..Default::default()
+        };
+        database::save_progress(&db, &old_book.id, &location).unwrap();
+        reading_marks::add_bookmark(&mut db, &old_book.id, location, Some("Keep")).unwrap();
+        drop(db);
+
+        let fb2_path = dir.path().join("station.fb2");
+        fs::write(
+            &fb2_path,
+            r##"<FictionBook>
+                <description><title-info>
+                    <book-title>Station</book-title>
+                    <author><nickname>Ada</nickname></author>
+                    <coverpage><image href="#cover.png"/></coverpage>
+                </title-info></description>
+                <body><section><title><p>Arrival</p></title><p>The train stopped.</p></section></body>
+                <binary id="cover.png" content-type="image/png">
+                    iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==
+                </binary>
+            </FictionBook>"##,
+        )
+        .unwrap();
+        let store = Store::spawn(db_path.clone(), || {}).unwrap();
+        let receive = || store.events().recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(receive(), Event::Ready));
+        let db = database::open(&db_path).unwrap();
+        assert_eq!(
+            database::summary(&db, &old_book.id).unwrap().progress,
+            Some(location)
+        );
+        assert_eq!(
+            database::search(&db, &old_book.id, None, "upgrade", 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            reading_marks::list_bookmarks(&db, &old_book.id, 0)
+                .unwrap()
+                .0[0]
+                .label
+                .as_deref(),
+            Some("Keep")
+        );
+        assert_eq!(
+            db.pragma_query_value(None, "foreign_keys", |row| row.get::<_, u8>(0))
+                .unwrap(),
+            1
+        );
+
+        store
+            .send(Command::ImportFb2 {
+                path: fb2_path.clone(),
+            })
+            .unwrap();
+        let Event::BookInserted {
+            book,
+            duplicate: false,
+        } = receive()
+        else {
+            panic!("the FB2 file should import successfully");
+        };
+        assert_eq!(book.format, BookFormat::Fb2);
+        assert_eq!(book.title, "Station");
+        store.send(Command::ImportFb2 { path: fb2_path }).unwrap();
+        assert!(
+            matches!(receive(), Event::BookInserted { book: other, duplicate: true } if other.id == book.id)
+        );
+        assert_eq!(
+            database::toc(&db, &book.id, book.chapter_count).unwrap(),
+            ["Arrival"]
+        );
+        assert_eq!(
+            read_chapter(&db_path, &book.id, 0).unwrap().paragraphs,
+            ["The train stopped."]
+        );
+        assert!(covers::read(&db, &book.id, CoverSize::Shelf)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            database::search(&db, &book.id, None, "train", 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        let filter = ShelfFilter {
+            format: Some(BookFormat::Fb2),
+            ..ShelfFilter::default()
+        };
+        assert_eq!(database::list_shelf(&db, 0, &filter).unwrap().0, [book]);
+    }
 }

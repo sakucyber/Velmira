@@ -176,6 +176,7 @@ pub enum ImportRequest {
 pub enum ImportBook {
     Text(ImportedText),
     Epub(PathBuf),
+    Fb2(PathBuf),
     Comic(PathBuf),
 }
 
@@ -190,8 +191,9 @@ pub fn import_book(path: PathBuf) -> Result<ImportBook, String> {
             .map(ImportBook::Text)
             .map_err(|e| e.to_string()),
         Some("epub") => Ok(ImportBook::Epub(path)),
+        Some("fb2") => Ok(ImportBook::Fb2(path)),
         Some("cbz") => Ok(ImportBook::Comic(path)),
-        _ => Err("Select a TXT, EPUB, or CBZ file.".into()),
+        _ => Err("Select a TXT, EPUB, FB2, or CBZ file.".into()),
     }
 }
 
@@ -215,7 +217,7 @@ impl ImportWorker {
                 for request in requests {
                     let path = match request {
                         ImportRequest::Pick => rfd::FileDialog::new()
-                            .add_filter("Books", &["txt", "epub", "cbz"])
+                            .add_filter("Books", &["txt", "epub", "fb2", "cbz"])
                             .pick_file(),
                         ImportRequest::File(path) => Some(path),
                     };

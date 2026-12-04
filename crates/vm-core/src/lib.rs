@@ -51,6 +51,7 @@ pub struct Loc {
 pub enum BookFormat {
     Txt,
     Epub,
+    Fb2,
     Cbz,
 }
 
@@ -59,6 +60,7 @@ impl BookFormat {
         match self {
             Self::Txt => "txt",
             Self::Epub => "epub",
+            Self::Fb2 => "fb2",
             Self::Cbz => "cbz",
         }
     }

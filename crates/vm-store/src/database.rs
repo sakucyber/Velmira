@@ -5,7 +5,7 @@ use vm_core::{BookFormat, BookSummary, Chapter, ImportedText, Loc, TxtEncoding};
 
 use crate::{covers, Error, ReadingStatus, Result, SearchHit, ShelfFilter, ShelfSort, ShelfStatus};
 
-const SCHEMA_VERSION: u32 = 6;
+const SCHEMA_VERSION: u32 = 7;
 const SHELF_PAGE: u32 = 60;
 const MAX_SHELF_QUERY_BYTES: usize = 1024;
 const MAX_TITLE_BYTES: usize = 4096;
@@ -21,7 +21,7 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
     let mut db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(
-        "PRAGMA foreign_keys = ON;
+        "PRAGMA foreign_keys = OFF;
          PRAGMA trusted_schema = OFF;
          PRAGMA synchronous = NORMAL;
          PRAGMA cache_size = -4096;
@@ -58,10 +58,20 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
     }
     if version < 6 {
         schema.execute_batch(include_str!("../migrations/0006_sync.sql"))?;
+    }
+    if version < 7 {
+        schema.execute_batch(include_str!("../migrations/0007_fb2_format.sql"))?;
+        // Rebuilding the parent table must not cascade into the existing library.
+        let broken_link = schema.prepare("PRAGMA foreign_key_check")?.exists([])?;
+        if broken_link {
+            return Err(Error::Invalid(
+                "library migration broke a foreign key".into(),
+            ));
+        }
         schema.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     schema.commit()?;
-    db.execute_batch("PRAGMA journal_mode = WAL;")?;
+    db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
     Ok(db)
 }
 
@@ -71,6 +81,7 @@ fn summary_row(row: &Row<'_>) -> rusqlite::Result<BookSummary> {
     let format = match text_column(row, 2)? {
         "txt" => BookFormat::Txt,
         "epub" => BookFormat::Epub,
+        "fb2" => BookFormat::Fb2,
         "cbz" => BookFormat::Cbz,
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
@@ -338,6 +349,7 @@ pub(super) fn text_id(book: &ImportedText, format: BookFormat) -> String {
     let domain = match format {
         BookFormat::Txt => "Velmira v1 normalized TXT book identity",
         BookFormat::Epub => "Velmira v1 normalized EPUB book identity",
+        BookFormat::Fb2 => "Velmira v1 normalized FB2 book identity",
         BookFormat::Cbz => unreachable!("comics are not imported as text"),
     };
     let mut hash = blake3::Hasher::new_derive_key(domain);

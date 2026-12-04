@@ -23,6 +23,18 @@ This project was developed with assistance from Codex.
 - Generate an editable storyboard in the desktop reader, render comic pages, and export them as CBZ. Use the desktop motion-comic studio to edit shots and subtitles and export vertical MP4 with external FFmpeg.
 - Resume chapter-to-comic jobs on desktop or Android. On desktop, the Agent CLI supports scripted batch generation and CBZ export. [Desktop commands](#desktop-automation)
 
+## Compare readers and comic tools
+
+| Tool | Choose it for | Official source |
+| --- | --- | --- |
+| Velmira | A local library and account-free device pairing, plus desktop storyboards, CBZ, and vertical MP4 export. Bring your own model providers and automate comic generation with the Agent CLI. | [Desktop automation](#desktop-automation) |
+| Readest | Reading across desktop, mobile, and the web, with broad format support and book and annotation sync. | [Readest](https://github.com/readest/readest#features) |
+| Koodo Reader | Reading across formats, with library import and backup through storage services such as WebDAV. | [Koodo Reader](https://github.com/koodo-reader/koodo-reader#features) |
+| KOReader | Reading on e-ink devices such as Kindle and Kobo, with PDF reflow and an interface tailored to e-ink. | [KOReader](https://github.com/koreader/koreader) |
+| Online AI comic editors | Creating and editing comic pages in a browser, with tools for layouts and speech bubbles. | [Anifusion](https://anifusion.ai/) |
+
+Velmira stores your library locally. Comic generation sends the selected passage to your configured text service and the resulting panel descriptions to your configured image service. [Data and privacy](#data-and-privacy)
+
 ## Features
 
 ### Local library
@@ -30,6 +42,7 @@ This project was developed with assistance from Codex.
 - Import TXT, EPUB, and CBZ files directly into your library.
 - Detect TXT encodings, remove front matter, split chapters, and index paragraphs.
 - Display EPUB tables of contents, text, and illustrations, with safe handling of resource references.
+- Import uncompressed `.fb2` files with chapters, title, author, and embedded cover in current desktop and Android builds from `main`.
 - Sort CBZ images in natural filename order and read them page by page.
 - Browse covers, search by title, filter by format and reading status, and sort books.
 - Rename, remove, and restore books. Reimporting a book restores its previous records.
@@ -173,7 +186,7 @@ apps/desktop/          Native desktop app, readers, comic generation, and update
 apps/android/          Native Android readers, model settings, and device sync
 crates/vm-ai/          Text and image requests, model pools, and failover
 crates/vm-core/        Core models for books, chapters, paragraphs, and locations
-crates/vm-format/      TXT, EPUB, and CBZ parsing
+crates/vm-format/      TXT, EPUB, FB2, and CBZ parsing
 crates/vm-media/       Cover generation and image decoding
 crates/vm-store/       SQLite library, reading progress, annotations, and comic archives
 crates/vm-sync/        Device pairing, encrypted channels, and the sync protocol

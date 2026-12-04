@@ -965,6 +965,9 @@ impl App {
                 Ok(Some(ImportBook::Epub(path))) => {
                     self.importing = self.send(Command::ImportEpub { path });
                 }
+                Ok(Some(ImportBook::Fb2(path))) => {
+                    self.importing = self.send(Command::ImportFb2 { path });
+                }
                 Ok(Some(ImportBook::Comic(path))) => {
                     self.importing = self.send(Command::ImportCbz { path })
                 }
@@ -1422,7 +1425,12 @@ impl App {
                         None,
                         self.tr("所有格式", "All formats"),
                     );
-                    for format in [BookFormat::Txt, BookFormat::Epub, BookFormat::Cbz] {
+                    for format in [
+                        BookFormat::Txt,
+                        BookFormat::Epub,
+                        BookFormat::Fb2,
+                        BookFormat::Cbz,
+                    ] {
                         ui.selectable_value(
                             &mut filter.format,
                             Some(format),
@@ -1497,8 +1505,8 @@ impl App {
                 (
                     self.tr("书架还是空的", "Your shelf is empty"),
                     self.tr(
-                        "导入 TXT、EPUB 或 CBZ，开始本地阅读。",
-                        "Import a TXT, EPUB, or CBZ to start reading.",
+                        "导入 TXT、EPUB、FB2 或 CBZ，开始本地阅读。",
+                        "Import a TXT, EPUB, FB2, or CBZ to start reading.",
                     ),
                 )
             } else {
@@ -3185,6 +3193,58 @@ impl eframe::App for App {
 #[cfg(test)]
 mod opening_tests {
     use super::*;
+
+    #[test]
+    fn startup_import_opens_an_fb2_from_the_filtered_shelf() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let file = store_dir.path().join("sample.FB2");
+        std::fs::write(
+            &file,
+            r#"<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+                <description><title-info><book-title>Sample novel</book-title></title-info></description>
+                <body><section><title><p>First chapter</p></title><p>Night fell.</p></section></body>
+            </FictionBook>"#,
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        let mut app = App::new(
+            ctx.clone(),
+            start,
+            Options {
+                data_dir: store_dir.path().to_owned(),
+                import: Some(file),
+                legacy: None,
+                bench: None,
+                pairing: None,
+                agent: None,
+            },
+        )
+        .unwrap();
+        app.shelf_filter.format = Some(BookFormat::Fb2);
+
+        while start.elapsed() < Duration::from_secs(5) {
+            app.events(&ctx);
+            if let [book] = app.book_list.as_slice() {
+                if app.reader.book_id() == Some(book.id.as_str()) {
+                    assert_eq!(book.format, BookFormat::Fb2);
+                    assert_eq!(book.title, "Sample novel");
+                    assert_eq!(book.chapter_count, 1);
+                    assert_eq!(
+                        app.reader.current_paragraph().as_deref(),
+                        Some("Night fell.")
+                    );
+                    assert!(!app.importing);
+                    return;
+                }
+            }
+            if let Some((notice, true)) = &app.notice {
+                panic!("{notice}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("The FB2 book was not listed and opened after import");
+    }
 
     #[test]
     fn legacy_fixed_paper_migrates_to_global_theme_and_follow_mode() {

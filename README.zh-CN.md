@@ -23,6 +23,18 @@ Velmira 是本地优先的小说与漫画阅读器，支持 TXT、EPUB 和 CBZ�
 - 在桌面阅读页生成、编辑分镜，出图后导出 CBZ。也可用桌面的「小说转漫剧」编辑镜头与字幕，并通过外部 FFmpeg 导出竖屏 MP4。
 - 桌面端和 Android 都支持接续未完成的章节转漫画任务。桌面还可用 Agent CLI 批量出图与导出 CBZ。[桌面命令](#桌面端自动化)
 
+## 阅读器与漫画工具对比
+
+| 工具 | 适用场景 | 官方资料 |
+| --- | --- | --- |
+| Velmira | 本地书库与免账号设备配对，桌面端支持分镜、CBZ 和竖屏 MP4 导出。可自选模型服务，并通过 Agent CLI 批量生成漫画。 | [桌面端自动化](#桌面端自动化) |
+| Readest | 在桌面、移动端和网页上阅读多种格式的电子书，同步书籍和批注。 | [Readest](https://github.com/readest/readest#features) |
+| Koodo Reader | 阅读多种格式的电子书，通过 WebDAV 等存储服务导入和备份书库。 | [Koodo Reader](https://github.com/koodo-reader/koodo-reader#features) |
+| KOReader | 在 Kindle、Kobo 等墨水屏设备上阅读，支持 PDF 重排及适配墨水屏的界面。 | [KOReader](https://github.com/koreader/koreader) |
+| 在线 AI 漫画编辑器 | 在浏览器中创作、编辑漫画页，使用内置的分格和对话气泡工具。 | [Anifusion](https://anifusion.ai/) |
+
+Velmira 将书库存储在本机。生成漫画时，选定正文会发送给配置好的文本服务，生成的分镜画面描述会发送给配置好的图像服务。[数据与隐私](#数据与隐私)
+
 ## 功能
 
 ### 本地书库
@@ -30,6 +42,7 @@ Velmira 是本地优先的小说与漫画阅读器，支持 TXT、EPUB 和 CBZ�
 - 导入 TXT、EPUB 和 CBZ，自动加入书架。
 - TXT 编码识别、书头清理、章节切分和段落索引。
 - EPUB 目录、正文、插图及安全资源引用。
+- 从当前 `main` 构建的桌面端和 Android 端可导入未压缩的 `.fb2` 文件，读取章节、书名、作者和内嵌封面。
 - CBZ 图片自然排序和按页阅读。
 - 封面、书名搜索、格式筛选、阅读状态筛选和排序。
 - 重命名、移出书架、恢复，以及重新导入时恢复原有记录。
@@ -183,7 +196,7 @@ apps/desktop/          原生桌面应用、阅读器、漫画生成与更新界
 apps/android/          原生 Android 阅读器、模型配置与设备同步
 crates/vm-ai/          文本/图像请求、模型池和故障转移
 crates/vm-core/        书籍、章节、段落和定位等核心模型
-crates/vm-format/      TXT、EPUB、CBZ 解析
+crates/vm-format/      TXT、EPUB、FB2、CBZ 解析
 crates/vm-media/       封面生成与图片解码
 crates/vm-store/       SQLite 书库、进度、书签、批注和漫画归档
 crates/vm-sync/        配对、加密信道和同步协议

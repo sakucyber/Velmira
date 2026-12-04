@@ -441,11 +441,8 @@ fn manga_run(
     max_pages: Option<u32>,
 ) -> Result<(), String> {
     let book = find_book(data_dir, book_id)?;
-    if !matches!(
-        book.format,
-        vm_core::BookFormat::Txt | vm_core::BookFormat::Epub
-    ) {
-        return Err("Automatic manga requires a TXT or EPUB book.".into());
+    if book.format == vm_core::BookFormat::Cbz {
+        return Err("Automatic manga requires a TXT, EPUB, or FB2 book.".into());
     }
     let folder = automatic_manga::project_folder(data_dir, book_id);
     let plan = if let Some(plan) = automatic_manga::load_plan(&folder)? {

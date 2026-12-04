@@ -581,7 +581,7 @@ pub fn validation_page(ui: &mut Ui, night: bool) {
             ui,
             palette,
             "还没有书籍",
-            "导入 TXT、EPUB 或 CBZ 开始阅读。",
+            "导入 TXT、EPUB、FB2 或 CBZ 开始阅读。",
         );
     });
     ui.add_space(tokens.space_xl);

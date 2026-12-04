@@ -43,6 +43,26 @@ pub(super) fn import_epub(db: &mut Connection, path: &Path) -> Result<(BookSumma
     Ok(result)
 }
 
+pub(super) fn import_fb2(db: &mut Connection, path: &Path) -> Result<(BookSummary, bool)> {
+    let parsed = vm_format::read_fb2(path)?;
+    let book_id = database::text_id(&parsed.text, BookFormat::Fb2);
+    let cover = if exists(db, &book_id)? {
+        None
+    } else {
+        parsed.cover.as_deref().and_then(thumbnail)
+    };
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = database::insert_covered_text(
+        &tx,
+        parsed.text,
+        BookFormat::Fb2,
+        parsed.author,
+        cover.as_ref(),
+    )?;
+    tx.commit()?;
+    Ok(result)
+}
+
 pub(super) fn epub_thumbnail<R: Read + Seek>(
     reader: &mut EpubReader<R>,
     candidates: &[vm_format::EpubImage],
