@@ -1,0 +1,81 @@
+name: Publish native release assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+      desktop_run:
+        description: Successful desktop package workflow run ID
+        required: true
+      android_run:
+        description: Successful Android package workflow run ID
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-native-${{ inputs.tag }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      DESKTOP_RUN: ${{ inputs.desktop_run }}
+      ANDROID_RUN: ${{ inputs.android_run }}
+    steps:
+      - name: Verify workflow runs and download packages
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)
+          for platform in desktop android; do
+            if [[ "$platform" == desktop ]]; then
+              run=$DESKTOP_RUN
+              workflow=native-packages.yml
+            else
+              run=$ANDROID_RUN
+              workflow=native-android.yml
+            fi
+            [[ "$run" =~ ^[0-9]+$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" |
+              jq -e --arg sha "$sha" --arg path ".github/workflows/$workflow" \
+                '.head_sha == $sha and .path == $path and .conclusion == "success"' >/dev/null
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --dir "builds/$platform"
+          done
+
+      - name: Check package names, sizes and digests
+        run: |
+          set -euo pipefail
+          version=${RELEASE_TAG#v}
+          mkdir assets
+          for suffix in windows-amd64-portable.zip windows-386.zip windows-arm64.zip \
+            linux-amd64.tar.gz linux-amd64.deb linux-amd64.pkg.tar.zst \
+            linux-386.tar.gz linux-386.deb linux-386.pkg.tar.zst linux-arm64.tar.gz macos-universal2.zip; do
+            printf '%s\n' "Velmira-Native-$version-$suffix"
+          done > expected.txt
+          for abi in arm64-v8a armeabi-v7a x86_64 universal; do
+            printf '%s\n' "Velmira-android-$abi.apk"
+          done >> expected.txt
+          while IFS= read -r name; do
+            mapfile -t matches < <(find builds -type f -name "$name")
+            [[ "${#matches[@]}" == 1 ]]
+            package=${matches[0]}
+            test "$(stat -c %s "$package")" -le 100000000
+            hash=$(sha256sum "$package" | cut -d ' ' -f 1)
+            expected="$hash  $name"
+            [[ "$(tr -d '\r' < "$package.sha256")" == "$expected" ]]
+            cp -- "$package" assets/
+            printf '%s\n' "$expected" > "assets/$name.sha256"
+          done < expected.txt
+
+      - name: Attach verified packages to the draft release
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' | grep -Fx true
+          gh release upload "$RELEASE_TAG" assets/* --clobber --repo "$GITHUB_REPOSITORY"
