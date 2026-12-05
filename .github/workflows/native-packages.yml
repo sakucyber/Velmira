@@ -1,13 +1,40 @@
 name: Build native desktop packages
 
 on:
+  push:
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify release tag matches the native apps
+        if: github.ref_type == 'tag'
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          for app in ("desktop", "android"):
+              version = tomllib.loads(Path(f"apps/{app}/Cargo.toml").read_text())["package"]["version"]
+              if tag != f"v{version}":
+                  raise SystemExit(f"{app} version {version} does not match tag {tag}")
+          PY
+
   desktop:
+    needs: version
     name: ${{ matrix.package }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -118,6 +145,7 @@ jobs:
           if-no-files-found: error
 
   macos:
+    needs: version
     name: macos-universal2
     runs-on: macos-15
     env:

@@ -41,7 +41,7 @@ LINUX_DISTRO_ARCHES = {
 }
 APP_NAME = "velmira-native"
 APP_URL = "https://github.com/sakucyber/Velmira"
-APP_DESCRIPTION = "Local-first desktop reader for TXT, EPUB and CBZ"
+APP_DESCRIPTION = "Local-first desktop reader for TXT, EPUB, FB2 and CBZ"
 MAX_WINDOWS_PORTABLE_BYTES = 100_000_000
 
 
@@ -382,7 +382,7 @@ def package(target: str, build_dir: Path, output_dir: Path, distributions: bool)
             (directory / "portable.txt").touch()
         (directory / "START-HERE.txt").write_text(
             f"Velmira Native {version}\n\n{instructions}\n\n"
-            "打开后点击「导入书籍」，或把 TXT、EPUB、CBZ 拖入窗口。\n"
+            "打开后点击「导入书籍」，或把 TXT、EPUB、FB2、CBZ 拖入窗口。\n"
             f"{APP_URL}\n",
             encoding="utf-8-sig",
         )

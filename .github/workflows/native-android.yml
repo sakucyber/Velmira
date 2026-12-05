@@ -1,6 +1,8 @@
 name: Build native Android APKs
 
 on:
+  push:
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -23,6 +25,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Verify Android release version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' apps/android/Cargo.toml)
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Android version $version does not match $GITHUB_REF_NAME"
+            exit 1
+          fi
       - name: Install Android SDK and NDK packages
         run: |
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -43,18 +53,19 @@ jobs:
           ./scripts/build-native-android.ps1 -Sdk $env:ANDROID_HOME `
             -Ndk (Join-Path $env:ANDROID_HOME "ndk/$env:ANDROID_NDK_VERSION") `
             -BuildToolsVersion $env:ANDROID_BUILD_TOOLS_VERSION `
-            -TargetApi $env:ANDROID_TARGET_API `
-            -VersionCode 1007
+            -TargetApi $env:ANDROID_TARGET_API
       - name: Record APK checksums
         shell: bash
         run: |
           cd dist
-          sha256sum Velmira-android-{arm64-v8a,armeabi-v7a,x86_64,universal}.apk > SHA256SUMS.txt
+          for apk in Velmira-android-*.apk; do
+            sha256sum "$apk" > "$apk.sha256"
+          done
       - uses: actions/upload-artifact@v5
         with:
           name: velmira-native-android-preview
           path: |
             dist/Velmira-android-*.apk
-            dist/SHA256SUMS.txt
+            dist/Velmira-android-*.apk.sha256
           compression-level: 0
           if-no-files-found: error

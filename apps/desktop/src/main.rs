@@ -2295,7 +2295,7 @@ impl App {
     fn show_about(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(self.night);
         ui::section_header(ui, p, "关于 Velmira", Some("本地优先的小说与漫画阅读器"));
-        ui.label(format!("版本 0.1.0 · {}", env!("CARGO_PKG_VERSION")));
+        ui.label(format!("版本 {}", env!("CARGO_PKG_VERSION")));
         ui.label("Rust · egui · SQLite");
         ui.label("MIT 许可证");
         ui.separator();

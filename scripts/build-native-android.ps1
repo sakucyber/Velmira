@@ -183,7 +183,8 @@ try {
     $version = $package.version
     if (!$VersionCode) {
         $major, $minor, $patch = (($version -split '[-+]', 2)[0] -split '\.') | ForEach-Object { [long]$_ }
-        $derivedVersionCode = $major * 1000000 + $minor * 1000 + $patch
+        # v0.1.0 shipped with versionCode 1007.
+        $derivedVersionCode = $major * 1000000 + $minor * 1000 + $patch + 7
         if ($minor -ge 1000 -or $patch -ge 1000 -or $derivedVersionCode -lt 1 -or $derivedVersionCode -gt 2100000000) {
             throw "Cannot derive an Android version code from $version. Pass -VersionCode."
         }
