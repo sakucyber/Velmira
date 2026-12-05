@@ -41,7 +41,11 @@
   </script>
 </head>
 <body>
-  <div class="bg-dots" aria-hidden="true"></div>
+  <div class="bg" aria-hidden="true">
+    <span class="bg-glow bg-glow-a"></span>
+    <span class="bg-glow bg-glow-b"></span>
+    <span class="bg-dots"></span>
+  </div>
   <div class="deco-layer" aria-hidden="true">
     <svg class="deco d1" viewBox="0 0 16 16"><path d="M0 8h16M8 0v16"/></svg>
     <svg class="deco d2" viewBox="0 0 24 24"><path d="M22 2H6v4h12v12h4z"/></svg>
@@ -53,7 +57,7 @@
     <svg class="deco d8" viewBox="0 0 24 24"><path d="M2 22V6h4v12h12v4z"/></svg>
   </div>
 
-  <a class="skip-link" href="#downloads">Skip to downloads</a>
+  <a class="skip-link" href="#downloads" data-t="skip">Skip to downloads</a>
 
   <header class="site-header">
     <nav class="nav" aria-label="Primary">
@@ -62,19 +66,26 @@
         <span class="brand-name">Velmira</span>
       </a>
       <div class="nav-links">
-        <a href="#features">Features</a>
-        <a href="#reading">Reading</a>
-        <a href="#downloads">Downloads</a>
-        <a href="#build">Build</a>
-        <a href="https://github.com/sakucyber/Velmira">GitHub</a>
+        <a href="#features" data-t="nav.features">Features</a>
+        <a href="#reading" data-t="nav.reading">Reading</a>
+        <a href="#downloads" data-t="nav.downloads">Downloads</a>
+        <a href="#build" data-t="nav.build">Build</a>
+        <a href="https://github.com/sakucyber/Velmira" data-t="nav.github">GitHub</a>
       </div>
       <div class="nav-actions">
-        <a class="nav-lang" href="https://github.com/sakucyber/Velmira/blob/main/README.zh-CN.md" lang="zh-CN">简体中文</a>
-        <button class="theme-toggle" type="button" aria-label="Switch color theme" aria-pressed="false">
+        <div class="lang-switch">
+          <button class="lang-button" type="button" id="lang-button" aria-haspopup="true" aria-expanded="false" aria-controls="lang-menu" aria-label="Language" data-t-aria="nav.lang">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.5 12h17M12 3.5c2.4 2.3 3.7 5.2 3.7 8.5s-1.3 6.2-3.7 8.5c-2.4-2.3-3.7-5.2-3.7-8.5S9.6 5.8 12 3.5z"/></svg>
+            <span class="lang-current" id="lang-current">EN</span>
+            <svg class="icon lang-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
+          </button>
+          <ul class="lang-menu" id="lang-menu" hidden></ul>
+        </div>
+        <button class="theme-toggle" type="button" aria-label="Switch color theme" aria-pressed="false" data-t-aria="nav.theme">
           <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></svg>
           <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>
         </button>
-        <a class="btn btn-primary btn-sm" href="#downloads">Download</a>
+        <a class="btn btn-primary btn-sm" href="#downloads" data-t="nav.download">Download</a>
       </div>
     </nav>
   </header>
@@ -82,253 +93,435 @@
   <main>
     <section class="hero" aria-labelledby="intro">
       <div class="hero-copy">
-        <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Local-first reader · v0.1.1</p>
+        <a class="eyebrow" href="https://github.com/sakucyber/Velmira/releases/tag/v0.1.1">
+          <span class="eyebrow-dot" aria-hidden="true"></span>
+          <span data-t="hero.eyebrow">Local-first reader</span>
+          <span class="eyebrow-ver">v0.1.1</span>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </a>
         <h1 class="hero-title" id="intro">
-          <span class="title-line"><span class="title-underline">Read novels.</span></span>
-          <span class="title-line title-accent">Make comics.</span>
+          <span class="title-line"><span class="title-underline" data-t="hero.title1">Read novels.</span></span>
+          <span class="title-line title-accent" data-t="hero.title2">Make comics.</span>
         </h1>
-        <p class="lead">Bring your TXT, EPUB, FB2, and CBZ books into a local library. On desktop, adapt a novel excerpt into an editable storyboard, comic pages, or a subtitled vertical video.</p>
+        <p class="lead" data-t="hero.lead">Bring your TXT, EPUB, FB2, and CBZ books into a local library. On desktop, adapt a novel excerpt into an editable storyboard, comic pages, or a subtitled vertical video.</p>
         <div class="cta-row">
           <a class="btn btn-primary btn-lg" href="#downloads">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v11.5m0 0 4.5-4.5M12 15l-4.5-4.5M4.5 19.5h15"/></svg>
-            <span class="btn-text"><strong>Download Velmira</strong><small>Windows · macOS · Linux · Android</small></span>
+            <span class="btn-text"><strong data-t="hero.cta">Download Velmira</strong><small data-t="hero.ctaSub">Windows · macOS · Linux · Android</small></span>
           </a>
-          <a class="btn btn-outline" href="https://github.com/sakucyber/Velmira">GitHub</a>
-          <a class="btn btn-outline" href="https://github.com/sakucyber/Velmira/releases/tag/v0.1.1">Release notes</a>
+          <a class="btn btn-outline" href="https://github.com/sakucyber/Velmira">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2.2-6-2.7m12 5.1v-3.5c0-1 .1-1.4-.5-2 2.6-.3 5.4-1.3 5.4-5.9 0-1.3-.5-2.4-1.3-3.2.1-.3.6-1.6-.1-3.3 0 0-1-.3-3.4 1.3a11.6 11.6 0 0 0-6 0C6.7 3.2 5.6 3.5 5.6 3.5c-.7 1.7-.2 3-.1 3.3-.8.8-1.3 1.9-1.3 3.2 0 4.6 2.8 5.6 5.4 5.9-.4.4-.7 1-.7 1.9V21"/></svg>
+            GitHub
+          </a>
+          <a class="btn btn-outline" href="https://github.com/sakucyber/Velmira/releases/tag/v0.1.1" data-t="hero.notes">Release notes</a>
         </div>
         <ul class="facts">
-          <li>MIT licensed</li>
-          <li>Rust · egui · SQLite</li>
-          <li>No account required</li>
+          <li>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+            <span data-t="hero.fact1">MIT licensed</span>
+          </li>
+          <li>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 8l-4 4 4 4M16 8l4 4-4 4M13.5 5.5l-3 13"/></svg>
+            <span data-t="hero.fact2">Rust · egui · SQLite</span>
+          </li>
+          <li>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l7 3v5.5c0 4.2-2.9 7.4-7 8.5-4.1-1.1-7-4.3-7-8.5V6.5z"/></svg>
+            <span data-t="hero.fact3">No account required</span>
+          </li>
         </ul>
       </div>
 
       <div class="hero-visual" aria-hidden="true">
-        <div class="flow">
-          <div class="flow-head">
-            <span class="flow-label">Import</span>
+        <div class="stage">
+          <div class="stage-import">
+            <span class="stage-label" data-t="fig.import">Import</span>
             <span class="chip">TXT</span>
             <span class="chip">EPUB</span>
             <span class="chip">FB2</span>
             <span class="chip">CBZ</span>
           </div>
-          <div class="flow-rail"><span class="flow-pulse"></span></div>
-          <div class="flow-cards">
-            <div class="flow-card">
-              <span class="flow-icon">
-                <svg class="icon" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="2.5"/><path d="M3.5 12h17M12 4v16"/></svg>
+          <div class="stage-rail"><span class="flow-pulse"></span></div>
+
+          <div class="win">
+            <div class="win-bar">
+              <span class="win-dots"><i></i><i></i><i></i></span>
+              <span class="win-title">Velmira</span>
+              <span class="win-pill">
+                <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+                <span data-t="fig.library">Local library</span>
               </span>
-              <span class="flow-text"><strong>Storyboard</strong><small>2–6 editable panels</small></span>
             </div>
-            <div class="flow-card">
-              <span class="flow-icon flow-icon-rust">
-                <svg class="icon" viewBox="0 0 24 24"><path d="M5 4.5h11.5L19 7v12.5H5z"/><path d="M8.5 10h8M8.5 13.5h5"/></svg>
+            <div class="win-body">
+              <div class="pane pane-novel">
+                <span class="pane-tag" data-t="fig.novel">Novel</span>
+                <span class="pane-title" data-t="fig.chapter">Chapter</span>
+                <span class="pane-lines">
+                  <i></i><i></i><i class="hl"></i><i></i><i></i><i class="short"></i>
+                </span>
+                <span class="pane-progress"><i></i></span>
+              </div>
+              <span class="pane-arrow">
+                <svg class="icon" viewBox="0 0 24 24"><path d="M4 12h15M13 6l6 6-6 6"/></svg>
               </span>
-              <span class="flow-text"><strong>Comic pages</strong><small>Export as CBZ</small></span>
-            </div>
-            <div class="flow-card">
-              <span class="flow-icon">
-                <svg class="icon" viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M10.5 18h3"/><path d="M11 8.5v5l3.5-2.5z"/></svg>
-              </span>
-              <span class="flow-text"><strong>Vertical video</strong><small>Subtitled MP4</small></span>
+              <div class="pane pane-comic">
+                <span class="pane-tag" data-t="fig.comic">Comic</span>
+                <div class="panels">
+                  <span class="panel p1"><i class="bubble"></i><i class="ink"></i></span>
+                  <span class="panel p2"><i class="ink"></i></span>
+                  <span class="panel p3"><i class="bubble"></i></span>
+                </div>
+              </div>
             </div>
           </div>
-          <p class="flow-foot">Desktop · bring your own model providers</p>
+
+          <div class="stage-out">
+            <div class="out-card">
+              <span class="out-icon">
+                <svg class="icon" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="2.5"/><path d="M3.5 12h17M12 4v16"/></svg>
+              </span>
+              <span class="out-text"><strong data-t="fig.storyboard">Storyboard</strong><small data-t="fig.storyboardSub">2–6 editable panels</small></span>
+            </div>
+            <div class="out-card">
+              <span class="out-icon out-icon-rust">
+                <svg class="icon" viewBox="0 0 24 24"><path d="M5 4.5h11.5L19 7v12.5H5z"/><path d="M8.5 10h8M8.5 13.5h5"/></svg>
+              </span>
+              <span class="out-text"><strong data-t="fig.comicPages">Comic pages</strong><small data-t="fig.comicPagesSub">Export as CBZ</small></span>
+            </div>
+            <div class="out-card">
+              <span class="out-icon">
+                <svg class="icon" viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M10.5 18h3"/><path d="M11 8.5v5l3.5-2.5z"/></svg>
+              </span>
+              <span class="out-text"><strong data-t="fig.video">Vertical video</strong><small data-t="fig.videoSub">Subtitled MP4</small></span>
+            </div>
+          </div>
+          <p class="stage-foot" data-t="fig.foot">Desktop · bring your own model providers</p>
         </div>
       </div>
     </section>
 
     <section class="section story tone-green" id="features" data-reveal aria-labelledby="local-title">
-      <div class="story-head">
-        <p class="story-q">Tired of readers that ask for an account?</p>
-        <h2 class="story-a" id="local-title">Your library stays on your device.</h2>
+      <div class="story-copy">
+        <div class="story-head">
+          <p class="story-q" data-t="s1.q">Tired of readers that ask for an account?</p>
+          <h2 class="story-a" id="local-title" data-t="s1.a">Your library stays on your device.</h2>
+        </div>
+        <div class="story-body">
+          <p data-t="s1.p1">Books, reading records, model settings, and pairing information are stored locally. Velmira ships without books and never uploads your entire library.</p>
+          <p data-t="s1.p2">Pair desktop and Android devices with a six-digit one-time code. Data travels over an encrypted Noise channel, and trust information stays on both devices.</p>
+          <ul class="chips">
+            <li data-t="s1.c1">No account</li>
+            <li data-t="s1.c2">Encrypted pairing</li>
+            <li data-t="s1.c3">Local SQLite library</li>
+          </ul>
+        </div>
       </div>
-      <div class="story-body">
-        <p>Books, reading records, model settings, and pairing information are stored locally. Velmira ships without books and never uploads your entire library.</p>
-        <p>Pair desktop and Android devices with a six-digit one-time code. Data travels over an encrypted Noise channel, and trust information stays on both devices.</p>
-        <ul class="chips">
-          <li>No account</li>
-          <li>Encrypted pairing</li>
-          <li>Local SQLite library</li>
-        </ul>
-      </div>
+
+      <figure class="fig fig-pair" aria-hidden="true">
+        <div class="pair">
+          <div class="pair-device pair-desktop">
+            <span class="pair-screen">
+              <i class="spine"></i><i class="spine"></i><i class="spine"></i><i class="spine"></i>
+            </span>
+            <span class="pair-label" data-t="fig.pairDesktop">Desktop</span>
+          </div>
+          <div class="pair-link">
+            <span class="pair-code"><i>4</i><i>8</i><i>2</i><i>1</i><i>9</i><i>7</i></span>
+            <span class="pair-line"><span class="pair-dot"></span></span>
+            <span class="pair-cap">
+              <svg class="icon" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></svg>
+              <span data-t="fig.pairCap">Encrypted Noise channel</span>
+            </span>
+          </div>
+          <div class="pair-device pair-phone">
+            <span class="pair-screen">
+              <i class="pline"></i><i class="pline"></i><i class="pline"></i>
+            </span>
+            <span class="pair-label" data-t="fig.pairAndroid">Android</span>
+          </div>
+        </div>
+        <figcaption class="fig-cap" data-t="s1.fig">Books, records, and model settings live in a local SQLite library.</figcaption>
+      </figure>
     </section>
 
-    <section class="section story tone-rust" data-reveal aria-labelledby="formats-title">
-      <div class="story-head">
-        <p class="story-q">Why do some files refuse to open?</p>
-        <h2 class="story-a" id="formats-title">TXT, EPUB, FB2, and CBZ just work.</h2>
+    <section class="section story story-reverse tone-rust" data-reveal aria-labelledby="formats-title">
+      <div class="story-copy">
+        <div class="story-head">
+          <p class="story-q" data-t="s2.q">Why do some files refuse to open?</p>
+          <h2 class="story-a" id="formats-title" data-t="s2.a">TXT, EPUB, FB2, and CBZ just work.</h2>
+        </div>
+        <div class="story-body">
+          <p data-t="s2.p1">Import files straight into the library. Velmira detects TXT encodings, removes front matter, splits chapters, and indexes paragraphs.</p>
+          <p data-t="s2.p2">EPUB tables of contents, text, and illustrations render with safe resource handling. Uncompressed FB2 files import with chapters, title, author, and cover. CBZ pages are sorted in natural filename order and read page by page.</p>
+          <p data-t="s2.p3">Browse covers, search by title, filter by format or reading status, and rename, remove, or restore books. Reimporting a book brings its previous records back.</p>
+          <ul class="chips">
+            <li>TXT</li>
+            <li>EPUB</li>
+            <li>FB2</li>
+            <li>CBZ</li>
+          </ul>
+        </div>
       </div>
-      <div class="story-body">
-        <p>Import files straight into the library. Velmira detects TXT encodings, removes front matter, splits chapters, and indexes paragraphs.</p>
-        <p>EPUB tables of contents, text, and illustrations render with safe resource handling. Uncompressed FB2 files import with chapters, title, author, and cover. CBZ pages are sorted in natural filename order and read page by page.</p>
-        <p>Browse covers, search by title, filter by format or reading status, and rename, remove, or restore books. Reimporting a book brings its previous records back.</p>
-        <ul class="chips">
-          <li>TXT</li>
-          <li>EPUB</li>
-          <li>FB2</li>
-          <li>CBZ</li>
-        </ul>
-      </div>
+
+      <figure class="fig fig-formats" aria-hidden="true">
+        <div class="fmt-stack">
+          <div class="fmt">
+            <span class="fmt-ext">TXT</span>
+            <span class="fmt-lines"><i></i><i></i><i></i></span>
+            <svg class="icon fmt-ok" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+          </div>
+          <div class="fmt">
+            <span class="fmt-ext">EPUB</span>
+            <span class="fmt-lines"><i></i><i></i><i></i></span>
+            <svg class="icon fmt-ok" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+          </div>
+          <div class="fmt">
+            <span class="fmt-ext">FB2</span>
+            <span class="fmt-lines"><i></i><i></i><i></i></span>
+            <svg class="icon fmt-ok" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+          </div>
+          <div class="fmt">
+            <span class="fmt-ext">CBZ</span>
+            <span class="fmt-lines"><i></i><i></i><i></i></span>
+            <svg class="icon fmt-ok" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+          </div>
+        </div>
+        <div class="fmt-out">
+          <span class="fmt-out-head" data-t="fig.fmtHead">Parsed on import</span>
+          <ol class="fmt-chapters">
+            <li><span data-t="fig.fmt1">Front matter removed</span><i></i></li>
+            <li><span data-t="fig.fmt2">Chapters split</span><i></i></li>
+            <li><span data-t="fig.fmt3">Paragraphs indexed</span><i></i></li>
+          </ol>
+          <span class="fmt-progress"><i></i></span>
+        </div>
+      </figure>
     </section>
 
     <section class="section story tone-green" data-reveal aria-labelledby="create-title">
-      <div class="story-head">
-        <p class="story-q">Want more than a reader?</p>
-        <h2 class="story-a" id="create-title">Turn an excerpt into a storyboard, comic pages, or a vertical video.</h2>
+      <div class="story-copy">
+        <div class="story-head">
+          <p class="story-q" data-t="s3.q">Want more than a reader?</p>
+          <h2 class="story-a" id="create-title" data-t="s3.a">Turn an excerpt into a storyboard, comic pages, or a vertical video.</h2>
+        </div>
+        <div class="story-body">
+          <p data-t="s3.p1">Create a storyboard of 2–6 panels from the passage you are reading, then review and edit each panel's visual description and source quotation before any image is generated.</p>
+          <p data-t="s3.p2">Bring your own text and image providers, including a local ComfyUI workflow. The model pool routes tasks across connections with ordered failover, round-robin, or random selection, plus requests-per-minute, concurrency, retry, and cooldown limits.</p>
+          <p data-t="s3.p3">Export comic pages as CBZ and read them in the library. The desktop motion-comic studio edits shots and subtitles and exports a vertical MP4 with external FFmpeg. The Agent CLI runs resumable batch jobs from the command line.</p>
+          <ul class="chips">
+            <li data-t="s3.c1">Storyboard</li>
+            <li data-t="s3.c2">CBZ export</li>
+            <li data-t="s3.c3">Vertical MP4</li>
+            <li data-t="s3.c4">Agent CLI</li>
+          </ul>
+        </div>
       </div>
-      <div class="story-body">
-        <p>Create a storyboard of 2–6 panels from the passage you are reading, then review and edit each panel's visual description and source quotation before any image is generated.</p>
-        <p>Bring your own text and image providers, including a local ComfyUI workflow. The model pool routes tasks across connections with ordered failover, round-robin, or random selection, plus requests-per-minute, concurrency, retry, and cooldown limits.</p>
-        <p>Export comic pages as CBZ and read them in the library. The desktop motion-comic studio edits shots and subtitles and exports a vertical MP4 with external FFmpeg. The Agent CLI runs resumable batch jobs from the command line.</p>
-        <ul class="chips">
-          <li>Storyboard</li>
-          <li>CBZ export</li>
-          <li>Vertical MP4</li>
-          <li>Agent CLI</li>
-        </ul>
-      </div>
+
+      <figure class="fig fig-create" aria-hidden="true">
+        <div class="pipe">
+          <div class="pipe-step">
+            <span class="pipe-tag" data-t="fig.pipe1">Passage</span>
+            <span class="pipe-passage"><i></i><i></i><i class="hl"></i><i></i></span>
+          </div>
+          <svg class="icon pipe-arrow" viewBox="0 0 24 24"><path d="M4 12h15M13 6l6 6-6 6"/></svg>
+          <div class="pipe-step">
+            <span class="pipe-tag" data-t="fig.pipe2">Storyboard</span>
+            <span class="pipe-panels"><i></i><i></i><i></i><i></i></span>
+          </div>
+          <svg class="icon pipe-arrow" viewBox="0 0 24 24"><path d="M4 12h15M13 6l6 6-6 6"/></svg>
+          <div class="pipe-step">
+            <span class="pipe-tag" data-t="fig.pipe3">Comic page</span>
+            <span class="pipe-page"><i class="bubble"></i><i class="ink"></i></span>
+          </div>
+          <svg class="icon pipe-arrow" viewBox="0 0 24 24"><path d="M4 12h15M13 6l6 6-6 6"/></svg>
+          <div class="pipe-step">
+            <span class="pipe-tag" data-t="fig.pipe4">Vertical MP4</span>
+            <span class="pipe-video"><i class="play"></i><i class="sub"></i></span>
+          </div>
+        </div>
+        <figcaption class="fig-cap" data-t="s3.fig">Review every panel before an image is generated.</figcaption>
+      </figure>
     </section>
 
     <section class="section" id="reading" data-reveal aria-labelledby="reading-title">
       <div class="section-head">
-        <h2 id="reading-title">Reading that stays out of the way.</h2>
-        <p>Everything you need to get through a long book, and nothing that gets between you and the page.</p>
+        <p class="section-kicker" data-t="r.kicker">Reader</p>
+        <h2 id="reading-title" data-t="r.title">Reading that stays out of the way.</h2>
+        <p data-t="r.sub">Everything you need to get through a long book, and nothing that gets between you and the page.</p>
       </div>
       <ul class="cards">
         <li class="card">
           <span class="card-icon" aria-hidden="true">
             <svg class="icon" viewBox="0 0 24 24"><path d="M4 5.5h16v13H4z"/><path d="M8 9.5h8M8 13h5"/></svg>
           </span>
-          <h3>Themes and type</h3>
-          <p>Paper, light, and dark themes with an adjustable font size.</p>
+          <h3 data-t="r.c1t">Themes and type</h3>
+          <p data-t="r.c1p">Paper, light, and dark themes with an adjustable font size.</p>
         </li>
         <li class="card">
           <span class="card-icon" aria-hidden="true">
             <svg class="icon" viewBox="0 0 24 24"><path d="M5 12h14M5 12l4-4M5 12l4 4M19 12l-4-4M19 12l-4 4"/></svg>
           </span>
-          <h3>Turn pages your way</h3>
-          <p>Keyboard, clicks, or touch gestures, with chapter jumps.</p>
+          <h3 data-t="r.c2t">Turn pages your way</h3>
+          <p data-t="r.c2p">Keyboard, clicks, or touch gestures, with chapter jumps.</p>
         </li>
         <li class="card">
           <span class="card-icon" aria-hidden="true">
             <svg class="icon" viewBox="0 0 24 24"><path d="M6.5 4h11v16l-5.5-4-5.5 4z"/></svg>
           </span>
-          <h3>Bookmarks and notes</h3>
-          <p>Four highlight colors, editable notes, and bookmarks that stay with the book.</p>
+          <h3 data-t="r.c3t">Bookmarks and notes</h3>
+          <p data-t="r.c3p">Four highlight colors, editable notes, and bookmarks that stay with the book.</p>
         </li>
         <li class="card">
           <span class="card-icon" aria-hidden="true">
             <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
           </span>
-          <h3>Search and resume</h3>
-          <p>Full-text search across the library and automatic resume at your last position.</p>
+          <h3 data-t="r.c4t">Search and resume</h3>
+          <p data-t="r.c4p">Full-text search across the library and automatic resume at your last position.</p>
         </li>
         <li class="card">
           <span class="card-icon" aria-hidden="true">
             <svg class="icon" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M3.5 12h17M12 4.5v15"/></svg>
           </span>
-          <h3>Comic reader</h3>
-          <p>Fit the page or its width, zoom and scroll, with separate comic progress.</p>
+          <h3 data-t="r.c5t">Comic reader</h3>
+          <p data-t="r.c5p">Fit the page or its width, zoom and scroll, with separate comic progress.</p>
         </li>
         <li class="card">
           <span class="card-icon" aria-hidden="true">
             <svg class="icon" viewBox="0 0 24 24"><path d="M12 3.5l7 3v5.5c0 4.2-2.9 7.4-7 8.5-4.1-1.1-7-4.3-7-8.5V6.5z"/><path d="M9 12.2l2.2 2.2L15.2 10"/></svg>
           </span>
-          <h3>Verified updates</h3>
-          <p>Release metadata and installer integrity are checked before an update installs.</p>
+          <h3 data-t="r.c6t">Verified updates</h3>
+          <p data-t="r.c6p">Release metadata and installer integrity are checked before an update installs.</p>
         </li>
       </ul>
     </section>
 
     <section class="section" id="downloads" aria-labelledby="download-title">
-      <div class="section-head section-head-row">
-        <h2 id="download-title">Download Velmira</h2>
-        <a class="section-link" href="https://github.com/sakucyber/Velmira/releases/tag/v0.1.1">v0.1.1 release notes</a>
+      <div class="panel">
+        <div class="section-head section-head-row">
+          <div>
+            <p class="section-kicker" data-t="d.kicker">Latest release · v0.1.1</p>
+            <h2 id="download-title" data-t="d.title">Download Velmira</h2>
+          </div>
+          <a class="section-link" href="https://github.com/sakucyber/Velmira/releases/tag/v0.1.1">
+            <span data-t="d.link">v0.1.1 release notes</span>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg>
+          </a>
+        </div>
+        <ul class="platforms">
+          <li class="platform">
+            <div class="platform-top">
+              <span class="platform-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24"><path d="M4 5.5h16v11H4z"/><path d="M9 19.5h6M12 16.5v3"/></svg>
+              </span>
+              <h3>Windows</h3>
+            </div>
+            <a class="btn btn-primary" href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-Native-0.1.1-windows-amd64-portable.zip" data-t="d.winBtn">x64 portable ZIP</a>
+            <ul class="platform-links">
+              <li><a href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-Native-0.1.1-windows-arm64.zip" data-t="d.win1">ARM64 ZIP</a></li>
+              <li><a href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-Native-0.1.1-windows-386.zip" data-t="d.win2">32-bit ZIP</a></li>
+            </ul>
+          </li>
+          <li class="platform">
+            <div class="platform-top">
+              <span class="platform-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24"><rect x="4" y="3.5" width="16" height="17" rx="2.5"/><path d="M4 15.5h16"/></svg>
+              </span>
+              <h3>macOS</h3>
+            </div>
+            <a class="btn btn-primary" href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-Native-0.1.1-macos-universal2.zip" data-t="d.macBtn">Universal ZIP</a>
+            <p class="platform-note" data-t="d.macNote">Apple Silicon and Intel</p>
+          </li>
+          <li class="platform">
+            <div class="platform-top">
+              <span class="platform-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24"><path d="M7 9.5l-3 3 3 3M17 9.5l3 3-3 3M13.5 6.5l-3 11"/></svg>
+              </span>
+              <h3>Linux</h3>
+            </div>
+            <a class="btn btn-primary" href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-Native-0.1.1-linux-amd64.tar.gz" data-t="d.linBtn">x64 portable archive</a>
+            <ul class="platform-links">
+              <li><a href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-Native-0.1.1-linux-arm64.tar.gz" data-t="d.lin1">ARM64 portable archive</a></li>
+              <li><a href="https://github.com/sakucyber/Velmira/releases/tag/v0.1.1" data-t="d.lin2">32-bit, Debian and Arch packages</a></li>
+            </ul>
+          </li>
+          <li class="platform">
+            <div class="platform-top">
+              <span class="platform-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M10.5 18h3"/></svg>
+              </span>
+              <h3>Android</h3>
+            </div>
+            <a class="btn btn-primary" href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-android-universal.apk" data-t="d.andBtn">Universal APK</a>
+            <ul class="platform-links">
+              <li><a href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-android-arm64-v8a.apk" data-t="d.and1">ARM64 APK</a></li>
+              <li><a href="https://github.com/sakucyber/Velmira/releases/tag/v0.1.1" data-t="d.and2">Other APKs</a></li>
+            </ul>
+            <p class="platform-note" data-t="d.andNote">Updating from 0.1.0 requires a fresh installation. Read the Android signing note before uninstalling.</p>
+          </li>
+        </ul>
+        <p class="release-note">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l7 3v5.5c0 4.2-2.9 7.4-7 8.5-4.1-1.1-7-4.3-7-8.5V6.5z"/><path d="M9 12.2l2.2 2.2L15.2 10"/></svg>
+          <span data-t="d.release">The release page lists SHA-256 checksums and details about package signing.</span>
+        </p>
       </div>
-      <ul class="platforms">
-        <li class="platform">
-          <div class="platform-top">
-            <span class="platform-icon" aria-hidden="true">
-              <svg class="icon" viewBox="0 0 24 24"><path d="M4 5.5h16v11H4z"/><path d="M9 19.5h6M12 16.5v3"/></svg>
-            </span>
-            <h3>Windows</h3>
-          </div>
-          <a class="btn btn-primary" href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-Native-0.1.1-windows-amd64-portable.zip">x64 portable ZIP</a>
-          <ul class="platform-links">
-            <li><a href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-Native-0.1.1-windows-arm64.zip">ARM64 ZIP</a></li>
-            <li><a href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-Native-0.1.1-windows-386.zip">32-bit ZIP</a></li>
-          </ul>
-        </li>
-        <li class="platform">
-          <div class="platform-top">
-            <span class="platform-icon" aria-hidden="true">
-              <svg class="icon" viewBox="0 0 24 24"><rect x="4" y="3.5" width="16" height="17" rx="2.5"/><path d="M4 15.5h16"/></svg>
-            </span>
-            <h3>macOS</h3>
-          </div>
-          <a class="btn btn-primary" href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-Native-0.1.1-macos-universal2.zip">Universal ZIP</a>
-          <p class="platform-note">Apple Silicon and Intel</p>
-        </li>
-        <li class="platform">
-          <div class="platform-top">
-            <span class="platform-icon" aria-hidden="true">
-              <svg class="icon" viewBox="0 0 24 24"><path d="M7 9.5l-3 3 3 3M17 9.5l3 3-3 3M13.5 6.5l-3 11"/></svg>
-            </span>
-            <h3>Linux</h3>
-          </div>
-          <a class="btn btn-primary" href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-Native-0.1.1-linux-amd64.tar.gz">x64 portable archive</a>
-          <ul class="platform-links">
-            <li><a href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-Native-0.1.1-linux-arm64.tar.gz">ARM64 portable archive</a></li>
-            <li><a href="https://github.com/sakucyber/Velmira/releases/tag/v0.1.1">32-bit, Debian and Arch packages</a></li>
-          </ul>
-        </li>
-        <li class="platform">
-          <div class="platform-top">
-            <span class="platform-icon" aria-hidden="true">
-              <svg class="icon" viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M10.5 18h3"/></svg>
-            </span>
-            <h3>Android</h3>
-          </div>
-          <a class="btn btn-primary" href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-android-universal.apk">Universal APK</a>
-          <ul class="platform-links">
-            <li><a href="https://github.com/sakucyber/Velmira/releases/download/v0.1.1/Velmira-android-arm64-v8a.apk">ARM64 APK</a></li>
-            <li><a href="https://github.com/sakucyber/Velmira/releases/tag/v0.1.1">Other APKs</a></li>
-          </ul>
-          <p class="platform-note">Updating from 0.1.0 requires a fresh installation. Read the Android signing note before uninstalling.</p>
-        </li>
-      </ul>
-      <p class="release-note">The release page lists SHA-256 checksums and details about package signing.</p>
     </section>
 
     <section class="section build" id="build" data-reveal aria-labelledby="build-title">
       <div class="section-head">
-        <h2 id="build-title">Build from source</h2>
-        <p>Velmira is a Rust workspace. Rust 1.88 or later builds the native desktop app; Windows produces <code>velmira-native.exe</code>, Linux and macOS produce <code>velmira-native</code>.</p>
+        <p class="section-kicker" data-t="b.kicker">Open source</p>
+        <h2 id="build-title" data-t="b.title">Build from source</h2>
+        <p data-t-html="b.p">Velmira is a Rust workspace. Rust 1.88 or later builds the native desktop app; Windows produces <code>velmira-native.exe</code>, Linux and macOS produce <code>velmira-native</code>.</p>
       </div>
       <div class="terminal">
         <div class="terminal-bar">
           <span class="terminal-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span class="terminal-title">shell</span>
-          <button class="terminal-copy" type="button" data-copy-target="#build-command">Copy</button>
+          <span class="terminal-title" data-t="b.shell">shell</span>
+          <button class="terminal-copy" type="button" data-copy-target="#build-command" data-t="b.copy">Copy</button>
         </div>
         <pre><code id="build-command"><span class="prompt">$</span> cargo build --release --locked -p velmira-native</code></pre>
       </div>
-      <p class="build-note"><a href="https://github.com/sakucyber/Velmira#build">Build and run options</a> · <a href="https://github.com/sakucyber/Velmira/blob/main/docs/architecture.md">Architecture</a> · <a href="https://github.com/sakucyber/Velmira/blob/main/docs/ROADMAP.md">Roadmap</a></p>
+      <ul class="build-tags">
+        <li data-t="b.tag1">Rust 1.88+</li>
+        <li data-t="b.tag2">MIT licensed</li>
+        <li data-t="b.tag3">Windows · macOS · Linux</li>
+      </ul>
+      <p class="build-note"><a href="https://github.com/sakucyber/Velmira#build" data-t="b.link1">Build and run options</a> · <a href="https://github.com/sakucyber/Velmira/blob/main/docs/architecture.md" data-t="f.architecture">Architecture</a> · <a href="https://github.com/sakucyber/Velmira/blob/main/docs/ROADMAP.md" data-t="f.roadmap">Roadmap</a></p>
     </section>
   </main>
 
   <footer class="site-footer">
-    <p class="footer-note">Velmira · MIT licensed · Developed with assistance from Codex.</p>
-    <nav aria-label="Project links">
-      <a href="https://github.com/sakucyber/Velmira">GitHub</a>
-      <a href="https://github.com/sakucyber/Velmira/blob/main/docs/architecture.md">Architecture</a>
-      <a href="https://github.com/sakucyber/Velmira/discussions">Discussions</a>
-      <a href="https://github.com/sakucyber/Velmira/issues/new/choose">Issues</a>
-      <a href="https://github.com/sakucyber/Velmira-old">Legacy edition</a>
-    </nav>
+    <div class="footer-top">
+      <div class="footer-brand">
+        <a class="brand" href="./" aria-label="Velmira home">
+          <span class="brand-mark" aria-hidden="true">V</span>
+          <span class="brand-name">Velmira</span>
+        </a>
+        <p data-t="f.tagline">Read novels. Make comics. A local-first reader for TXT, EPUB, FB2, and CBZ.</p>
+      </div>
+      <nav class="footer-nav" aria-label="Project links">
+        <div class="footer-col">
+          <h3 data-t="f.project">Project</h3>
+          <a href="https://github.com/sakucyber/Velmira" data-t="f.github">GitHub</a>
+          <a href="https://github.com/sakucyber/Velmira/releases/tag/v0.1.1" data-t="f.releases">Releases</a>
+          <a href="https://github.com/sakucyber/Velmira/issues/new/choose" data-t="f.issues">Issues</a>
+          <a href="https://github.com/sakucyber/Velmira/discussions" data-t="f.discussions">Discussions</a>
+        </div>
+        <div class="footer-col">
+          <h3 data-t="f.docs">Docs</h3>
+          <a href="https://github.com/sakucyber/Velmira#build" data-t="f.build">Build</a>
+          <a href="https://github.com/sakucyber/Velmira/blob/main/docs/architecture.md" data-t="f.architecture">Architecture</a>
+          <a href="https://github.com/sakucyber/Velmira/blob/main/docs/ROADMAP.md" data-t="f.roadmap">Roadmap</a>
+        </div>
+        <div class="footer-col">
+          <h3 data-t="f.more">More</h3>
+          <a href="https://github.com/sakucyber/Velmira/blob/main/README.zh-CN.md" lang="zh-CN" data-t="f.zh">简体中文</a>
+          <a href="https://github.com/sakucyber/Velmira-old" data-t="f.legacy">Legacy edition</a>
+        </div>
+      </nav>
+    </div>
+    <p class="footer-note" data-t="f.note">Velmira · MIT licensed · Developed with assistance from Codex.</p>
   </footer>
 
+  <script src="i18n.js"></script>
   <script>
     (function () {
       var root = document.documentElement;
@@ -392,6 +585,25 @@
         });
       }
 
+      // Highlight the nav link for the section currently in view.
+      var navLinks = Array.prototype.slice.call(document.querySelectorAll('.nav-links a[href^="#"]'));
+      var sections = navLinks
+        .map(function (link) { return document.querySelector(link.getAttribute('href')); })
+        .filter(Boolean);
+
+      if (sections.length && 'IntersectionObserver' in window) {
+        var spy = new IntersectionObserver(function (entries) {
+          entries.forEach(function (entry) {
+            if (!entry.isIntersecting) return;
+            navLinks.forEach(function (link) {
+              link.classList.toggle('is-active', link.getAttribute('href') === '#' + entry.target.id);
+            });
+          });
+        }, { rootMargin: '-45% 0px -50% 0px' });
+
+        sections.forEach(function (section) { spy.observe(section); });
+      }
+
       var copyButton = document.querySelector('[data-copy-target]');
       if (copyButton) {
         copyButton.addEventListener('click', function () {
@@ -399,12 +611,16 @@
           if (!target) return;
           var text = target.textContent.replace(/^\s*\$\s*/, '').trim();
 
+          var label = function (key, fallback) {
+            return window.velmiraI18n ? window.velmiraI18n.t(key) : fallback;
+          };
+
           var done = function () {
             copyButton.classList.add('is-done');
-            copyButton.textContent = 'Copied';
+            copyButton.textContent = label('b.copied', 'Copied');
             window.setTimeout(function () {
               copyButton.classList.remove('is-done');
-              copyButton.textContent = 'Copy';
+              copyButton.textContent = label('b.copy', 'Copy');
             }, 1800);
           };
 
