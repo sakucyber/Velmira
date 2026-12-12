@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2 · Reading and navigation
+
+- Choose horizontal paging, vertical paging, or continuous scrolling. Adjust the font size, line spacing, and page width in the reader.
+- On Android, tap the new Continue Reading card on the bookshelf to reopen your last book. Drag the handle on the settings panel to resize it.
+- In continuous mode, swipe to scroll and tap to stop. The reader remembers the first visible line in single-column text and keeps an overlap when you tap to move on from a partially scrolled page.
+- **Android upgrade** — The development signing certificate has changed since 0.1.1. Back up your books and reading records before uninstalling the previous app. Uninstalling can erase the local library. [Release notes and downloads](https://github.com/sakucyber/Velmira/releases/tag/v0.1.2)
+
 ## 0.1.0 · Native Rust release
 
 Velmira 0.1.0 begins the Rust release series. The desktop and Android apps share Rust crates for parsing, pagination, storage, AI requests, and synchronization. The desktop interface uses egui, and the library is stored in SQLite.
