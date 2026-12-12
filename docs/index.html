@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Read TXT, EPUB, FB2, and CBZ locally, and turn novel excerpts into comics and vertical videos with Velmira.">
-  <meta name="theme-color" content="#f8f6ef" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#101513" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#faf7ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0e1e1d" media="(prefers-color-scheme: dark)">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://sakucyber.github.io/Velmira/">
   <meta property="og:title" content="Velmira">
@@ -17,8 +17,8 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://sakucyber.github.io/Velmira/social-card.png">
   <title>Velmira · Read novels. Make comics.</title>
-  <link rel="icon" href="favicon.png" type="image/png">
-  <link rel="stylesheet" href="site.css">
+  <link rel="icon" href="favicon.png?v=book" type="image/png">
+  <link rel="stylesheet" href="site.css?v=book">
   <script>
     // Decide the theme before the first paint: saved choice first, then the system setting.
     (function () {
@@ -41,28 +41,15 @@
   </script>
 </head>
 <body>
-  <div class="bg" aria-hidden="true">
-    <span class="bg-glow bg-glow-a"></span>
-    <span class="bg-glow bg-glow-b"></span>
-    <span class="bg-dots"></span>
-  </div>
-  <div class="deco-layer" aria-hidden="true">
-    <svg class="deco d1" viewBox="0 0 16 16"><path d="M0 8h16M8 0v16"/></svg>
-    <svg class="deco d2" viewBox="0 0 24 24"><path d="M22 2H6v4h12v12h4z"/></svg>
-    <svg class="deco d3" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="4"/></svg>
-    <svg class="deco d4" viewBox="0 0 12 12"><path d="M6 0l6 6-6 6L0 6z"/></svg>
-    <svg class="deco d5" viewBox="0 0 16 16"><path d="M0 8h16M8 0v16"/></svg>
-    <svg class="deco d6" viewBox="0 0 100 87"><path d="M50 0l50 87H0z"/></svg>
-    <svg class="deco d7" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></svg>
-    <svg class="deco d8" viewBox="0 0 24 24"><path d="M2 22V6h4v12h12v4z"/></svg>
-  </div>
-
   <a class="skip-link" href="#downloads" data-t="skip">Skip to downloads</a>
 
   <header class="site-header">
     <nav class="nav" aria-label="Primary">
       <a class="brand" href="./" aria-label="Velmira home">
-        <span class="brand-mark" aria-hidden="true">V</span>
+        <svg class="brand-mark" width="40" height="36" aria-hidden="true" viewBox="0 0 40 36">
+          <path fill="currentColor" d="M1 7q9 0 17 6v19Q10 26 1 26Zm38 0Q30 7 22 13v19q8-6 17-6Z"/>
+          <path fill="var(--rust)" d="M7 1Q15 2 20 8Q25 2 33 1v4q-8 1-13 7Q15 6 7 5Z"/>
+        </svg>
         <span class="brand-name">Velmira</span>
       </a>
       <div class="nav-links">
@@ -70,7 +57,6 @@
         <a href="#reading" data-t="nav.reading">Reading</a>
         <a href="#downloads" data-t="nav.downloads">Downloads</a>
         <a href="#build" data-t="nav.build">Build</a>
-        <a href="https://github.com/sakucyber/Velmira" data-t="nav.github">GitHub</a>
       </div>
       <div class="nav-actions">
         <div class="lang-switch">
@@ -100,109 +86,60 @@
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
         </a>
         <h1 class="hero-title" id="intro">
-          <span class="title-line"><span class="title-underline" data-t="hero.title1">Read novels.</span></span>
+          <span class="title-line" data-t="hero.title1">Read novels.</span>
           <span class="title-line title-accent" data-t="hero.title2">Make comics.</span>
         </h1>
         <p class="lead" data-t="hero.lead">Bring your TXT, EPUB, FB2, and CBZ books into a local library. On desktop, adapt a novel excerpt into an editable storyboard, comic pages, or a subtitled vertical video.</p>
         <div class="cta-row">
           <a class="btn btn-primary btn-lg" href="#downloads">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v11.5m0 0 4.5-4.5M12 15l-4.5-4.5M4.5 19.5h15"/></svg>
-            <span class="btn-text"><strong data-t="hero.cta">Download Velmira</strong><small data-t="hero.ctaSub">Windows · macOS · Linux · Android</small></span>
+            <span data-t="hero.cta">Download Velmira</span>
           </a>
           <a class="btn btn-outline" href="https://github.com/sakucyber/Velmira">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2.2-6-2.7m12 5.1v-3.5c0-1 .1-1.4-.5-2 2.6-.3 5.4-1.3 5.4-5.9 0-1.3-.5-2.4-1.3-3.2.1-.3.6-1.6-.1-3.3 0 0-1-.3-3.4 1.3a11.6 11.6 0 0 0-6 0C6.7 3.2 5.6 3.5 5.6 3.5c-.7 1.7-.2 3-.1 3.3-.8.8-1.3 1.9-1.3 3.2 0 4.6 2.8 5.6 5.4 5.9-.4.4-.7 1-.7 1.9V21"/></svg>
             GitHub
           </a>
-          <a class="btn btn-outline" href="https://github.com/sakucyber/Velmira/releases/tag/v0.1.2" data-t="hero.notes">Release notes</a>
+          <a class="notes-link" href="https://github.com/sakucyber/Velmira/releases/tag/v0.1.2" data-t="hero.notes">Release notes</a>
         </div>
-        <ul class="facts">
-          <li>
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
-            <span data-t="hero.fact1">MIT licensed</span>
-          </li>
-          <li>
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 8l-4 4 4 4M16 8l4 4-4 4M13.5 5.5l-3 13"/></svg>
-            <span data-t="hero.fact2">Rust · egui · SQLite</span>
-          </li>
-          <li>
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l7 3v5.5c0 4.2-2.9 7.4-7 8.5-4.1-1.1-7-4.3-7-8.5V6.5z"/></svg>
-            <span data-t="hero.fact3">No account required</span>
-          </li>
-        </ul>
+        <p class="platform-line" data-t="hero.ctaSub">Windows · macOS · Linux · Android</p>
       </div>
 
       <div class="hero-visual" aria-hidden="true">
-        <div class="stage">
-          <div class="stage-import">
-            <span class="stage-label" data-t="fig.import">Import</span>
-            <span class="chip">TXT</span>
-            <span class="chip">EPUB</span>
-            <span class="chip">FB2</span>
-            <span class="chip">CBZ</span>
-          </div>
-          <div class="stage-rail"><span class="flow-pulse"></span></div>
-
-          <div class="win">
-            <div class="win-bar">
-              <span class="win-dots"><i></i><i></i><i></i></span>
-              <span class="win-title">Velmira</span>
-              <span class="win-pill">
-                <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
-                <span data-t="fig.library">Local library</span>
-              </span>
-            </div>
-            <div class="win-body">
-              <div class="pane pane-novel">
-                <span class="pane-tag" data-t="fig.novel">Novel</span>
-                <span class="pane-title" data-t="fig.chapter">Chapter</span>
-                <span class="pane-lines">
-                  <i></i><i></i><i class="hl"></i><i></i><i></i><i class="short"></i>
-                </span>
-                <span class="pane-progress"><i></i></span>
-              </div>
-              <span class="pane-arrow">
-                <svg class="icon" viewBox="0 0 24 24"><path d="M4 12h15M13 6l6 6-6 6"/></svg>
-              </span>
-              <div class="pane pane-comic">
-                <span class="pane-tag" data-t="fig.comic">Comic</span>
-                <div class="panels">
-                  <span class="panel p1"><i class="bubble"></i><i class="ink"></i></span>
-                  <span class="panel p2"><i class="ink"></i></span>
-                  <span class="panel p3"><i class="bubble"></i></span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="stage-out">
-            <div class="out-card">
-              <span class="out-icon">
-                <svg class="icon" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="2.5"/><path d="M3.5 12h17M12 4v16"/></svg>
-              </span>
-              <span class="out-text"><strong data-t="fig.storyboard">Storyboard</strong><small data-t="fig.storyboardSub">2–6 editable panels</small></span>
-            </div>
-            <div class="out-card">
-              <span class="out-icon out-icon-rust">
-                <svg class="icon" viewBox="0 0 24 24"><path d="M5 4.5h11.5L19 7v12.5H5z"/><path d="M8.5 10h8M8.5 13.5h5"/></svg>
-              </span>
-              <span class="out-text"><strong data-t="fig.comicPages">Comic pages</strong><small data-t="fig.comicPagesSub">Export as CBZ</small></span>
-            </div>
-            <div class="out-card">
-              <span class="out-icon">
-                <svg class="icon" viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M10.5 18h3"/><path d="M11 8.5v5l3.5-2.5z"/></svg>
-              </span>
-              <span class="out-text"><strong data-t="fig.video">Vertical video</strong><small data-t="fig.videoSub">Subtitled MP4</small></span>
-            </div>
-          </div>
-          <p class="stage-foot" data-t="fig.foot">Desktop · bring your own model providers</p>
-        </div>
+        <img class="bookscape" src="bookscape-small.webp"
+             srcset="bookscape-small.webp 860w, bookscape.webp 1720w"
+             sizes="(min-width: 1350px) 732px, (min-width: 960px) 53vw, (min-width: 640px) 560px, 95vw"
+             width="860" height="650" alt="" fetchpriority="high">
       </div>
     </section>
+
+    <div class="contents">
+      <a href="#features">
+        <svg viewBox="0 0 56 56" aria-hidden="true">
+          <path class="wash" d="M7 10h8v32H7zm13-3h7v35h-7zm10 7 8-3 10 28-8 3z"/>
+          <path d="M6 9h10v34H6zM6 15h10M6 36h10m4-30h8v37h-8zm0 28h8m3-20 8-3 10 29-8 3zM34 20l7-2m-1 18 7-2M3 48h50"/>
+        </svg>
+        <span><strong data-t="fig.library">Local library</strong><small><span data-t="s1.c1">No account</span> · <span data-t="s1.c2">Encrypted pairing</span></small></span>
+      </a>
+      <a href="#formats">
+        <svg viewBox="0 0 56 56" aria-hidden="true">
+          <path class="wash" d="M8 14h17l6 6h17v24H8z"/>
+          <path d="M7 44V12h17l5 6h19v6M7 44l5-20h41l-5 20H7Zm12-10h17m-6-6 6 6-6 5"/>
+        </svg>
+        <span><strong data-t="s2.q">Book formats</strong><small>TXT · EPUB · FB2 · CBZ</small></span>
+      </a>
+      <a href="#create">
+        <svg viewBox="0 0 56 56" aria-hidden="true">
+          <path class="wash" d="M7 10h31v13H7zm1 18h12v17H8zm17 0h14v17H25z"/>
+          <path d="M39 34v12H6V9h29M7 23h22M20 24v22M45 5l6 5-18 22-9 4 2-9zM41 10l6 5M26 27l7 5"/>
+        </svg>
+        <span><strong data-t="s3.q">Comic studio</strong><small><span data-t="s3.c1">Storyboard</span> · CBZ · MP4</small></span>
+      </a>
+    </div>
 
     <section class="section story tone-green" id="features" data-reveal aria-labelledby="local-title">
       <div class="story-copy">
         <div class="story-head">
-          <p class="story-q" data-t="s1.q">Tired of readers that ask for an account?</p>
+          <p class="story-q" data-t="s1.q">Your library</p>
           <h2 class="story-a" id="local-title" data-t="s1.a">Your library stays on your device.</h2>
         </div>
         <div class="story-body">
@@ -243,10 +180,10 @@
       </figure>
     </section>
 
-    <section class="section story story-reverse tone-rust" data-reveal aria-labelledby="formats-title">
+    <section class="section story story-reverse tone-rust" id="formats" data-reveal aria-labelledby="formats-title">
       <div class="story-copy">
         <div class="story-head">
-          <p class="story-q" data-t="s2.q">Why do some files refuse to open?</p>
+          <p class="story-q" data-t="s2.q">Book formats</p>
           <h2 class="story-a" id="formats-title" data-t="s2.a">TXT, EPUB, FB2, and CBZ just work.</h2>
         </div>
         <div class="story-body">
@@ -297,10 +234,10 @@
       </figure>
     </section>
 
-    <section class="section story tone-green" data-reveal aria-labelledby="create-title">
+    <section class="section story tone-green" id="create" data-reveal aria-labelledby="create-title">
       <div class="story-copy">
         <div class="story-head">
-          <p class="story-q" data-t="s3.q">Want more than a reader?</p>
+          <p class="story-q" data-t="s3.q">Comic studio</p>
           <h2 class="story-a" id="create-title" data-t="s3.a">Turn an excerpt into a storyboard, comic pages, or a vertical video.</h2>
         </div>
         <div class="story-body">
@@ -354,14 +291,14 @@
             <svg class="icon" viewBox="0 0 24 24"><path d="M4 5.5h16v13H4z"/><path d="M8 9.5h8M8 13h5"/></svg>
           </span>
           <h3 data-t="r.c1t">Themes and type</h3>
-          <p data-t="r.c1p">Paper, light, and dark themes with an adjustable font size.</p>
+          <p data-t="r.c1p">Choose a paper, light, or dark theme. Adjust the font size, line spacing, and page width.</p>
         </li>
         <li class="card">
           <span class="card-icon" aria-hidden="true">
             <svg class="icon" viewBox="0 0 24 24"><path d="M5 12h14M5 12l4-4M5 12l4 4M19 12l-4-4M19 12l-4 4"/></svg>
           </span>
           <h3 data-t="r.c2t">Turn pages your way</h3>
-          <p data-t="r.c2p">Keyboard, clicks, or touch gestures, with chapter jumps.</p>
+          <p data-t="r.c2p">Turn pages horizontally or vertically, or scroll continuously. Jump to any chapter.</p>
         </li>
         <li class="card">
           <span class="card-icon" aria-hidden="true">
@@ -469,7 +406,7 @@
       <div class="section-head">
         <p class="section-kicker" data-t="b.kicker">Open source</p>
         <h2 id="build-title" data-t="b.title">Build from source</h2>
-        <p data-t-html="b.p">Velmira is a Rust workspace. Rust 1.88 or later builds the native desktop app; Windows produces <code>velmira-native.exe</code>, Linux and macOS produce <code>velmira-native</code>.</p>
+        <p data-t-html="b.p">Build the desktop app with Rust 1.88 or later. Windows produces <code>velmira-native.exe</code>. Linux and macOS produce <code>velmira-native</code>.</p>
       </div>
       <div class="terminal">
         <div class="terminal-bar">
@@ -479,10 +416,19 @@
         </div>
         <pre><code id="build-command"><span class="prompt">$</span> cargo build --release --locked -p velmira-native</code></pre>
       </div>
-      <ul class="build-tags">
-        <li data-t="b.tag1">Rust 1.88+</li>
-        <li data-t="b.tag2">MIT licensed</li>
-        <li data-t="b.tag3">Windows · macOS · Linux</li>
+      <ul class="facts">
+        <li>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+          <span data-t="hero.fact1">MIT licensed</span>
+        </li>
+        <li>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 8l-4 4 4 4M16 8l4 4-4 4M13.5 5.5l-3 13"/></svg>
+          <span data-t="hero.fact2">Rust · egui · SQLite</span>
+        </li>
+        <li>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l7 3v5.5c0 4.2-2.9 7.4-7 8.5-4.1-1.1-7-4.3-7-8.5V6.5z"/></svg>
+          <span data-t="hero.fact3">No account required</span>
+        </li>
       </ul>
       <p class="build-note"><a href="https://github.com/sakucyber/Velmira#build" data-t="b.link1">Build and run options</a> · <a href="https://github.com/sakucyber/Velmira/blob/main/docs/architecture.md" data-t="f.architecture">Architecture</a> · <a href="https://github.com/sakucyber/Velmira/blob/main/docs/ROADMAP.md" data-t="f.roadmap">Roadmap</a></p>
     </section>
@@ -492,7 +438,10 @@
     <div class="footer-top">
       <div class="footer-brand">
         <a class="brand" href="./" aria-label="Velmira home">
-          <span class="brand-mark" aria-hidden="true">V</span>
+          <svg class="brand-mark" width="40" height="36" aria-hidden="true" viewBox="0 0 40 36">
+            <path fill="currentColor" d="M1 7q9 0 17 6v19Q10 26 1 26Zm38 0Q30 7 22 13v19q8-6 17-6Z"/>
+            <path fill="var(--rust)" d="M7 1Q15 2 20 8Q25 2 33 1v4q-8 1-13 7Q15 6 7 5Z"/>
+          </svg>
           <span class="brand-name">Velmira</span>
         </a>
         <p data-t="f.tagline">Read novels. Make comics. A local-first reader for TXT, EPUB, FB2, and CBZ.</p>
@@ -521,7 +470,7 @@
     <p class="footer-note" data-t="f.note">Velmira · MIT licensed · Developed with assistance from Codex.</p>
   </footer>
 
-  <script src="i18n.js"></script>
+  <script src="i18n.js?v=book"></script>
   <script>
     (function () {
       var root = document.documentElement;
@@ -587,16 +536,15 @@
 
       // Highlight the nav link for the section currently in view.
       var navLinks = Array.prototype.slice.call(document.querySelectorAll('.nav-links a[href^="#"]'));
-      var sections = navLinks
-        .map(function (link) { return document.querySelector(link.getAttribute('href')); })
-        .filter(Boolean);
+      var sections = document.querySelectorAll('main section[id]');
 
       if (sections.length && 'IntersectionObserver' in window) {
         var spy = new IntersectionObserver(function (entries) {
           entries.forEach(function (entry) {
             if (!entry.isIntersecting) return;
             navLinks.forEach(function (link) {
-              link.classList.toggle('is-active', link.getAttribute('href') === '#' + entry.target.id);
+              var section = entry.target.classList.contains('story') ? 'features' : entry.target.id;
+              link.classList.toggle('is-active', link.getAttribute('href') === '#' + section);
             });
           });
         }, { rootMargin: '-45% 0px -50% 0px' });
