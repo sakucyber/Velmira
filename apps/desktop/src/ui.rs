@@ -2,6 +2,69 @@ use eframe::egui::{self, Color32, Response, RichText, Ui};
 
 use crate::theme::{mix, Palette, Tokens};
 
+/// A thin progress track. `fraction` is clamped to `0..=1`.
+#[cfg(not(target_os = "android"))]
+pub fn progress_bar(ui: &mut Ui, palette: Palette, width: f32, fraction: f32) -> Response {
+    let (track, response) = ui.allocate_exact_size(egui::vec2(width, 4.0), egui::Sense::hover());
+    ui.painter().rect_filled(track, 2.0, palette.line);
+    let filled = track.width() * fraction.clamp(0.0, 1.0);
+    if filled > 0.5 {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(track.min, egui::vec2(filled, track.height())),
+            2.0,
+            palette.accent,
+        );
+    }
+    response
+}
+
+/// A single-choice segmented control. Returns `true` when the selection moved.
+pub fn segmented<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    palette: Palette,
+    tokens: Tokens,
+    options: &[(T, &str)],
+    selected: &mut T,
+) -> bool {
+    let mut changed = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let visuals = &mut ui.visuals_mut().widgets;
+        visuals.inactive.weak_bg_fill = palette.surface;
+        visuals.inactive.bg_stroke = egui::Stroke::new(1.0_f32, palette.line);
+        visuals.hovered.weak_bg_fill = palette.surface2;
+        visuals.hovered.bg_stroke = egui::Stroke::new(1.0_f32, palette.line);
+        visuals.active.weak_bg_fill = palette.accent_weak;
+        visuals.active.bg_stroke = egui::Stroke::new(1.0_f32, palette.accent);
+        #[cfg(target_os = "android")]
+        let width = (ui.available_width() / options.len().max(1) as f32).max(tokens.touch_min);
+        #[cfg(target_os = "android")]
+        {
+            ui.spacing_mut().button_padding.x = 4.0;
+        }
+        #[cfg(not(target_os = "android"))]
+        let width = 0.0;
+        for (value, label) in options {
+            let is_selected = *value == *selected;
+            let color = if is_selected {
+                palette.accent
+            } else {
+                palette.ink
+            };
+            let response = ui.add(
+                egui::Button::selectable(is_selected, RichText::new(*label).color(color))
+                    .corner_radius(tokens.radius_sm)
+                    .min_size(egui::vec2(width, tokens.control_height)),
+            );
+            if response.clicked() && !is_selected {
+                *selected = *value;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
 pub fn card<R>(
     ui: &mut Ui,
     palette: Palette,

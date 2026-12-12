@@ -114,7 +114,6 @@ pub(crate) struct Library {
     hits: Vec<SearchHit>,
     mark: Option<MarkEditor>,
     comic_progress: Option<(String, Loc)>,
-    page_style: crate::reading_preferences::PageStyle,
     comic_fit_width: bool,
 }
 
@@ -142,6 +141,8 @@ impl Library {
             .map_err(std::io::Error::other)?;
         let mut reader = Reader::new(LayoutWorker::spawn(ctx.clone())?);
         reader.apply_preferences(prefs.font_size, prefs.paper.as_deref());
+        reader.apply_layout(prefs.line_spacing, prefs.page_width);
+        reader.set_page_style(prefs.page_style);
         Ok(Self {
             android,
             data_dir: data_dir.to_owned(),
@@ -186,7 +187,6 @@ impl Library {
             hits: Vec::new(),
             mark: None,
             comic_progress: None,
-            page_style: crate::reading_preferences::PageStyle::Page,
             comic_fit_width: false,
         })
     }
@@ -1289,15 +1289,17 @@ impl Library {
         if self.reader.is_open() {
             let (mut font, paper) = self.reader.preferences();
             let mut paper = paper.map(str::to_owned);
+            let (mut line_spacing, mut page_width) = self.reader.layout();
+            let mut page_style = self.reader.page_style();
             ui.add_space(12.0);
             match crate::reading_preferences::show(
                 ui,
                 self.night,
-                true,
                 &mut font,
                 &mut paper,
-                &mut self.page_style,
-                &mut self.comic_fit_width,
+                &mut page_style,
+                &mut line_spacing,
+                &mut page_width,
             ) {
                 Some(crate::reading_preferences::Action::Font(font)) => {
                     self.reader.apply_preferences(font, paper.as_deref());
@@ -1308,11 +1310,13 @@ impl Library {
                     self.reader.apply_preferences(font, Some(&paper));
                 }
                 Some(crate::reading_preferences::Action::PageStyle(style)) => {
-                    self.page_style = style
+                    self.reader.set_page_style(style)
                 }
-                Some(crate::reading_preferences::Action::FitWidth(fit)) => {
-                    self.comic_fit_width = fit;
-                    self.comic.set_fit_width(fit);
+                Some(crate::reading_preferences::Action::LineSpacing(spacing)) => {
+                    self.reader.apply_layout(spacing, page_width);
+                }
+                Some(crate::reading_preferences::Action::PageWidth(width)) => {
+                    self.reader.apply_layout(line_spacing, width);
                 }
                 None => {}
             }
@@ -2081,6 +2085,7 @@ impl eframe::App for Library {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
         let (font_size, paper) = self.reader.preferences();
+        let (line_spacing, page_width) = self.reader.layout();
         self.preferences.update(
             ctx,
             Preferences {
@@ -2091,6 +2096,9 @@ impl eframe::App for Library {
                 font_size,
                 paper: paper.map(str::to_owned),
                 app_theme: None,
+                line_spacing,
+                page_width,
+                page_style: self.reader.page_style(),
             },
             ctx.input(|input| !input.focused),
         );

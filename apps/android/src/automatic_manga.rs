@@ -419,27 +419,61 @@ impl AutomaticManga {
 
 fn chapter_control(ui: &mut egui::Ui, label: &str, value: &mut u32, min: u32, max: u32) {
     ui.label(format!("{label}  {value}"));
+    let ink = ui.visuals().text_color();
+    let stepper = egui::vec2(42.0, 46.0);
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                *value > min,
-                egui::Button::new("−").min_size(egui::vec2(42.0, 46.0)),
+        let can_decrease = *value > min;
+        if can_decrease
+            && crate::icons::button_sized(
+                ui,
+                crate::icons::Icon::Minus,
+                ink,
+                16.0,
+                stepper,
+                true,
+                "减小",
             )
             .clicked()
         {
             *value -= 1;
+        } else if !can_decrease {
+            crate::icons::button_sized(
+                ui,
+                crate::icons::Icon::Minus,
+                ink,
+                16.0,
+                stepper,
+                false,
+                "减小",
+            );
         }
         let width = (ui.available_width() - 50.0).clamp(24.0, 440.0);
         ui.spacing_mut().slider_width = width;
         ui.add(egui::Slider::new(value, min..=max).show_value(false));
-        if ui
-            .add_enabled(
-                *value < max,
-                egui::Button::new("＋").min_size(egui::vec2(42.0, 46.0)),
+        let can_increase = *value < max;
+        if can_increase
+            && crate::icons::button_sized(
+                ui,
+                crate::icons::Icon::Plus,
+                ink,
+                16.0,
+                stepper,
+                true,
+                "增大",
             )
             .clicked()
         {
             *value += 1;
+        } else if !can_increase {
+            crate::icons::button_sized(
+                ui,
+                crate::icons::Icon::Plus,
+                ink,
+                16.0,
+                stepper,
+                false,
+                "增大",
+            );
         }
     });
 }
