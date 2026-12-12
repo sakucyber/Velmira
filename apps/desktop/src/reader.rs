@@ -55,6 +55,22 @@ struct ScrollPages {
     neighbours: Vec<(usize, TextureHandle)>,
     loading: Option<u64>,
     prefetch_failed: bool,
+    restore: Option<f32>,
+    moved: bool,
+    velocity: f32,
+}
+
+impl ScrollPages {
+    fn coast(&mut self, dt: f32) -> f32 {
+        // Exponential decay keeps travel consistent across refresh rates.
+        let old = self.velocity;
+        self.velocity *= (-7.5 * dt.clamp(0.0, 0.05)).exp();
+        let distance = (old - self.velocity) / 7.5;
+        if self.velocity.abs() < 24.0 {
+            self.velocity = 0.0;
+        }
+        distance
+    }
 }
 
 struct PageTurn {
@@ -87,7 +103,9 @@ struct TouchGesture {
     start: Option<egui::Pos2>,
     tap: Option<egui::Pos2>,
     last_y: Option<f32>,
+    motion: Option<egui::emath::History<f32>>,
     scroll_delta: f32,
+    suppress_tap: bool,
     began_at_first: bool,
     began_at_last: bool,
     style: PageStyle,
@@ -254,6 +272,7 @@ impl PageGeometry {
         // high-DPI / ultrawide displays without reducing the logical viewport.
         let scale = density
             .clamp(1.0, 3.0)
+            .min(128.0 / font)
             .min(4096.0 / size.x.max(size.y))
             .min((4_194_304.0 / (size.x * size.y)).sqrt());
         Self {
@@ -591,6 +610,20 @@ impl Reader {
 
     pub fn set_page_style(&mut self, style: PageStyle) {
         if self.page_style != style {
+            if self.pending.is_none()
+                && self.running.is_none()
+                && self.chapter_request.is_none()
+                && ((self.page_style == PageStyle::Continuous && self.scroll.offset < 0.0)
+                    || (style == PageStyle::Continuous && self.layout.is_some()))
+            {
+                if let Some(loc) = self.loc() {
+                    self.pending = Some(Request {
+                        position: Flip::Keep(loc),
+                        persist_page_start: false,
+                        turn: 0,
+                    });
+                }
+            }
             self.page_style = style;
             self.turn = None;
             self.scroll = ScrollPages::default();
@@ -1029,6 +1062,17 @@ impl Reader {
                 &rendered.raster.rgba,
             );
             self.scroll = ScrollPages::default();
+            if self.page_style == PageStyle::Continuous
+                && matches!(request.position, Flip::Keep(_))
+                && rendered.index + 1 < rendered.count
+            {
+                // Apply after the neighbour is ready, so there is no blank strip.
+                self.scroll.restore = rendered
+                    .layout
+                    .line_top(rendered.index, target)
+                    .filter(|y| *y > 0.0)
+                    .map(|y| y / scale);
+            }
             if request.turn != 0 && self.page_style != PageStyle::Continuous {
                 let illustrations = self.layout.as_ref().map_or_else(Vec::new, |layout| {
                     layout
@@ -1143,12 +1187,7 @@ impl Reader {
         self.scroll
             .neighbours
             .retain(|(index, _)| index.abs_diff(self.page) == 1);
-        if let (Some(book), Some(layout)) = (&mut self.book, &self.layout) {
-            if let Some(start) = layout.page_start(self.page) {
-                book.loc = start;
-                book.summary.progress = Some(start);
-                self.unsaved = Some(start);
-            }
+        if let Some(layout) = &self.layout {
             self.inline.textures.retain(|(id, _)| {
                 nearby_pages(self.page, self.page_count, self.page_style).any(|page| {
                     layout
@@ -1157,6 +1196,52 @@ impl Reader {
                         .any(|item| item.ordinal == *id)
                 })
             });
+        }
+    }
+
+    // The most visible page can start well below the top of the viewport.
+    // Moving straight to its successor would skip the remaining text. Keep
+    // a line of overlap when advancing from a partially scrolled page.
+    fn scroll_one_screen(&mut self, step: i8, height: f32, margin: f32) -> bool {
+        if self.page_style != PageStyle::Continuous
+            || self.pending.is_some()
+            || self.running.is_some()
+            || self.chapter_request.is_some()
+            || self.layout_dirty
+        {
+            return false;
+        }
+        let distance = if self.scroll.offset == 0.0 {
+            height
+        } else {
+            (height - 2.0 * margin - self.font_px * self.line_spacing.factor()).max(height * 0.5)
+        };
+        let before = (self.page, self.scroll.offset);
+        self.scroll_by(f32::from(step) * distance, height);
+        if before == (self.page, self.scroll.offset) {
+            // No cached neighbour or a chapter boundary. Use normal navigation.
+            return false;
+        }
+        self.scroll.restore = None;
+        self.remember_scroll_position(height);
+        true
+    }
+
+    fn remember_scroll_position(&mut self, height: f32) {
+        let (Some(book), Some(layout)) = (&mut self.book, &self.layout) else {
+            return;
+        };
+        let (page, top) = if self.scroll.offset < 0.0 && self.page > 0 {
+            (self.page - 1, height + self.scroll.offset)
+        } else {
+            (self.page, self.scroll.offset)
+        };
+        if let Some(loc) = layout.first_visible_line(page, top * self.render_scale) {
+            if book.summary.progress != Some(loc) {
+                book.loc = loc;
+                book.summary.progress = Some(loc);
+                self.unsaved = Some(loc);
+            }
         }
     }
 
@@ -1276,6 +1361,10 @@ impl Reader {
         let tap_area = rect;
         let response = ui.interact(tap_area, page_surface_id(), egui::Sense::click_and_drag());
         let blocked = dialog_open || egui::Popup::is_any_open(ui.ctx()) || resizing;
+        let stopping = self.scroll.velocity != 0.0 && ui.input(|i| i.pointer.any_pressed());
+        if stopping || blocked || !ui.input(|i| i.focused) {
+            self.scroll.velocity = 0.0;
+        }
         let (touch_page, touch_input) = ui.input(|input| {
             if input.focused {
                 self.touch.style = self.page_style;
@@ -1283,6 +1372,10 @@ impl Reader {
                     self.touch.began_at_first = self.scroll.offset == 0.0 && self.page == 0;
                     self.touch.began_at_last =
                         self.scroll.offset == 0.0 && self.page + 1 == self.page_count;
+                }
+                if input.pointer.any_pressed() {
+                    // A tap brakes a fling. A second drag can still begin immediately.
+                    self.touch.suppress_tap = stopping;
                 }
                 self.touch.update(&input.events, tap_area, !blocked)
             } else {
@@ -1362,21 +1455,63 @@ impl Reader {
             && !self.layout_dirty
         {
             self.prefetch_neighbour(ui.ctx(), theme);
-            if !blocked {
-                let delta = if touch_input {
-                    self.touch.scroll_delta
-                } else if response.hovered() {
+            if self
+                .scroll
+                .neighbours
+                .iter()
+                .any(|(idx, _)| *idx == self.page + 1)
+            {
+                if let Some(offset) = self.scroll.restore.take() {
+                    self.scroll_by(offset, rect.height());
+                }
+            }
+            let focused = ui.input(|i| i.focused);
+            #[cfg(target_os = "android")]
+            let selecting = selection_update.is_some();
+            #[cfg(not(target_os = "android"))]
+            let selecting = false;
+            let mut wheeling = false;
+            if !blocked && focused && !selecting && navigation.is_none() {
+                let wheel = if !touch_input && response.hovered() {
                     -ui.input(|input| input.smooth_scroll_delta.y)
                 } else {
                     0.0
                 };
-                #[cfg(target_os = "android")]
-                let delta = if selection_update.is_some() {
-                    0.0
+                let delta = if touch_input {
+                    self.scroll.velocity = self.touch.release_velocity(time);
+                    self.touch.scroll_delta
+                } else if wheel != 0.0 {
+                    wheeling = true;
+                    self.scroll.velocity = 0.0;
+                    wheel
                 } else {
-                    delta
+                    self.scroll.coast(ui.input(|i| i.stable_dt))
                 };
-                self.scroll_by(delta, rect.height());
+                if delta != 0.0 {
+                    self.scroll.restore = None;
+                    let before = (self.page, self.scroll.offset);
+                    self.scroll_by(delta, rect.height());
+                    if (self.page, self.scroll.offset) != before {
+                        self.scroll.moved = true;
+                    } else {
+                        self.scroll.velocity = 0.0;
+                    }
+                }
+            } else {
+                self.scroll.velocity = 0.0;
+            }
+            if wheeling || self.scroll.velocity != 0.0 {
+                ui.ctx().request_repaint();
+            }
+            // One progress write when the gesture settles, never one per frame.
+            if self.scroll.moved
+                && (blocked
+                    || !focused
+                    || (!wheeling && self.touch.active.is_empty() && self.scroll.velocity == 0.0))
+            {
+                self.remember_scroll_position(rect.height());
+                self.scroll.moved = false;
+                ui.ctx().request_repaint();
             }
         }
         let copy_requested = !blocked
@@ -1454,6 +1589,11 @@ impl Reader {
             painter.rect_filled(rect, 0, bg);
         }
         self.selection_anchor = None;
+        let content_clip = if self.page_style == PageStyle::Continuous {
+            rect.shrink2(egui::vec2(0.0, margin.y))
+        } else {
+            rect
+        };
         let current = self
             .texture
             .as_ref()
@@ -1473,7 +1613,7 @@ impl Reader {
             let scale = self.render_scale;
             let visible = text_rect(canvas, texture.size_vec2() / scale, margin.y);
             if let Some(layout) = &self.layout {
-                let painter = ui.painter_at(visible.intersect(rect));
+                let painter = ui.painter_at(visible.intersect(content_clip));
                 let draw = |start: Loc, end: Loc, color| {
                     for r in layout.range_rects(page, (start, end)) {
                         let position = visible.min + egui::vec2(r.x, r.y) / scale;
@@ -1517,7 +1657,7 @@ impl Reader {
                         layout.hit_test(page, point.x, point.y)
                     };
                     if let Some((origin, end)) = selection_update {
-                        if visible.contains(origin) {
+                        if visible.intersect(content_clip).contains(origin) {
                             if let Some((a, b)) = to_loc(origin).zip(to_loc(end)) {
                                 self.selection = Some(if a == b {
                                     let text = self
@@ -1533,7 +1673,9 @@ impl Reader {
                     }
                     let to_rect = |rect| illustration_rect(rect, visible.min, scale);
                     if self.turn.is_none() {
-                        if let Some(point) = tap.filter(|point| visible.contains(*point)) {
+                        if let Some(point) =
+                            tap.filter(|point| visible.intersect(content_clip).contains(*point))
+                        {
                             if let Some(annotation) = self.annotations.iter().rev().find(|mark| {
                                 let end = Loc {
                                     off: mark.end_off,
@@ -1640,7 +1782,7 @@ impl Reader {
                     }
                 }
             }
-            ui.painter_at(rect)
+            ui.painter_at(content_clip)
                 .image(texture.id(), visible, IMAGE_UV, Color32::WHITE);
         }
         if self.texture.is_none() {
@@ -1805,7 +1947,16 @@ impl Reader {
         let chapter = if resizing || dialog_open {
             None
         } else {
-            navigation.and_then(|navigation| self.request_navigation(navigation))
+            match navigation {
+                Some(Navigation::Page(step))
+                    if self.scroll_one_screen(step, rect.height(), margin.y) =>
+                {
+                    ui.ctx().request_repaint();
+                    None
+                }
+                Some(action) => self.request_navigation(action),
+                None => None,
+            }
         };
         if self.pending.is_some() && !resizing && !self.inline.awaiting_list {
             ui.ctx().request_repaint();
@@ -1898,6 +2049,29 @@ fn paint_illustration(
 }
 
 impl TouchGesture {
+    // Android can batch touch events and remove the pointer on release. Sample
+    // the final touch position once per frame, including the lift itself.
+    fn release_velocity(&mut self, time: f64) -> f32 {
+        let Some(y) = self.last_y.or_else(|| self.start.map(|pos| pos.y)) else {
+            self.motion = None;
+            return 0.0;
+        };
+        let samples = self
+            .motion
+            .get_or_insert_with(|| egui::emath::History::new(0..16, 0.12));
+        samples.add(time, y);
+        if !self.active.is_empty() {
+            return 0.0;
+        }
+        self.last_y = None;
+        let speed = -samples.velocity().unwrap_or_default();
+        if samples.duration() >= 0.01 && speed.abs() > 340.0 {
+            speed.clamp(-2000.0, 2000.0)
+        } else {
+            0.0
+        }
+    }
+
     fn update(
         &mut self,
         events: &[egui::Event],
@@ -1910,6 +2084,7 @@ impl TouchGesture {
         self.scroll_delta = 0.0;
         if !enabled {
             self.start = None;
+            self.last_y = None;
         }
         for event in events {
             let egui::Event::Touch {
@@ -1938,6 +2113,7 @@ impl TouchGesture {
             }
             match phase {
                 egui::TouchPhase::Start => {
+                    self.motion = None;
                     self.last_y = None;
                     self.start = (enabled && self.active.is_empty() && canvas.contains(*pos))
                         .then_some(*pos);
@@ -1946,6 +2122,10 @@ impl TouchGesture {
                     }
                 }
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    if *phase == egui::TouchPhase::Cancel {
+                        self.last_y = None;
+                        self.scroll_delta = 0.0;
+                    }
                     if let Some(index) = self.active.iter().position(|&known| known == key) {
                         self.active.swap_remove(index);
                         if let Some(start) = self.start.take() {
@@ -1967,7 +2147,8 @@ impl TouchGesture {
                                     if self.style != PageStyle::Continuous || at_edge {
                                         page = Some(Navigation::Page(if forward { 1 } else { -1 }));
                                     }
-                                } else if self.last_y.is_none()
+                                } else if !self.suppress_tap
+                                    && self.last_y.is_none()
                                     && delta.length() < 10.0
                                     && canvas.contains(*pos)
                                 {
@@ -2271,6 +2452,101 @@ mod tests {
     }
 
     #[test]
+    fn max_font_is_valid_on_high_density_screens() {
+        let geometry = PageGeometry::new(
+            egui::vec2(330.0, 700.0),
+            48.0,
+            3.0,
+            crate::reading_preferences::LineSpacing::Loose,
+            PageWidth::Medium,
+        );
+        assert!(geometry.page.font_size <= 128.0);
+        assert!(geometry.page.line_height <= 256.0);
+        assert!((geometry.page.font_size / geometry.scale - 48.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn scrolling_saves_the_first_visible_line_even_after_texture_swap() {
+        let mut paginator = vm_text::Paginator::from_static_font_data(crate::workers::cjk_font());
+        let paragraphs = vec!["风起时，书页微微翻动。"; 40];
+        let layout = paginator
+            .paginate(
+                1,
+                &paragraphs,
+                PageBox {
+                    width: 400.0,
+                    height: 200.0,
+                    font_size: 16.0,
+                    line_height: 20.0,
+                },
+            )
+            .unwrap();
+        let mut reader = reader();
+        reader.layout = Some(Arc::new(layout));
+        reader.render_scale = 2.0;
+        reader.page = 1;
+        reader.scroll.offset = -33.0;
+        reader.remember_scroll_position(126.0);
+        let loc = reader.unsaved().unwrap().1;
+        assert_eq!((loc.chapter, loc.para, loc.off), (1, 9, 0));
+        let layout = reader.layout.as_ref().unwrap();
+        assert_eq!(layout.line_top(0, loc), Some(180.0));
+        assert_eq!(layout.first_visible_line(0, 180.0), Some(loc));
+        reader.progress_sent(loc);
+        reader.remember_scroll_position(126.0);
+        assert!(reader.unsaved().is_none());
+        reader.scroll.offset = 35.0;
+        reader.remember_scroll_position(126.0);
+        assert_eq!(reader.unsaved().unwrap().1.para, 13);
+    }
+
+    #[test]
+    fn continuous_swipes_coast_only_on_a_fast_release() {
+        use egui::TouchPhase::{Cancel, End, Move, Start};
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 640.0));
+        let mut gesture = TouchGesture {
+            style: PageStyle::Continuous,
+            ..Default::default()
+        };
+        let mut sample = |time, phase, y| {
+            let event = egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos: egui::pos2(160.0, y),
+                force: None,
+            };
+            gesture.update(&[event], area, true);
+            gesture.release_velocity(time)
+        };
+        assert_eq!(sample(0.0, Start, 400.0), 0.0);
+        assert_eq!(sample(0.04, Move, 340.0), 0.0);
+        assert!((sample(0.08, End, 280.0) - 1500.0).abs() < 0.1);
+        sample(1.0, Start, 200.0);
+        sample(1.06, Move, 300.0);
+        assert_eq!(sample(1.25, End, 300.0), 0.0);
+        sample(2.0, Start, 200.0);
+        sample(2.06, Move, 300.0);
+        assert_eq!(sample(2.08, Cancel, 350.0), 0.0);
+        sample(3.0, Start, 200.0);
+        assert_eq!(sample(3.04, End, 400.0), -2000.0);
+    }
+
+    #[test]
+    fn fling_is_frame_rate_independent_and_stops() {
+        let travel = |fps| {
+            let mut scroll = ScrollPages {
+                velocity: 1250.0,
+                ..Default::default()
+            };
+            let total: f32 = (0..fps).map(|_| scroll.coast(1.0 / fps as f32)).sum();
+            assert_eq!(scroll.velocity, 0.0);
+            total
+        };
+        assert!((travel(30) - travel(120)).abs() < 1.0);
+    }
+
+    #[test]
     fn phone_page_widths_remain_distinct_at_different_densities() {
         for width in [320.0, 360.0, 390.0, 412.0, 640.0] {
             for density in [1.0, 2.25, 3.0] {
@@ -2327,6 +2603,39 @@ mod tests {
         assert_eq!(gesture.scroll_delta, 50.0);
         gesture.update(&[touch(End, 250.0)], area, false);
         assert_eq!(gesture.scroll_delta, 0.0);
+    }
+
+    #[test]
+    fn tapping_after_a_partial_scroll_keeps_the_next_unread_line_visible() {
+        let mut reader = reader();
+        reader.set_page_style(PageStyle::Continuous);
+        let ctx = egui::Context::default();
+        let texture = |name| {
+            ctx.load_texture(
+                name,
+                ColorImage::filled([2, 2], Color32::WHITE),
+                TextureOptions::LINEAR,
+            )
+        };
+        reader.texture = Some((texture("one"), Theme::White));
+        reader.scroll.neighbours = vec![(0, texture("zero")), (2, texture("two"))];
+        reader.scroll.offset = -150.0;
+        assert!(reader.scroll_one_screen(1, 600.0, 13.0));
+        assert_eq!(reader.page, 2);
+        let next_top = 600.0 + reader.scroll.offset;
+        let travel = next_top + 150.0;
+        assert!(travel > 500.0 && travel < 574.0);
+        assert!(reader.scroll_one_screen(-1, 600.0, 13.0));
+        assert_eq!(reader.page, 1);
+        // When moving back we can stop at the page start, but never skip text.
+        let back = next_top - reader.scroll.offset;
+        assert!(back > 0.0 && back < 574.0);
+        // At the end of a chapter, first reveal the rest of its final page.
+        reader.scroll.offset = -150.0;
+        assert!(reader.scroll_one_screen(1, 600.0, 13.0));
+        assert!(reader.scroll_one_screen(1, 600.0, 13.0));
+        assert_eq!((reader.page, reader.scroll.offset), (2, 0.0));
+        assert!(!reader.scroll_one_screen(1, 600.0, 13.0));
     }
 
     #[test]

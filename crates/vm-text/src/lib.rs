@@ -189,6 +189,39 @@ impl PageLayout {
         Some(index)
     }
 
+    /// Logical start of the first visible text line in a scrolled single column.
+    /// Keep the whole line when a swipe stops partway through a glyph.
+    pub fn first_visible_line(&self, index: usize, y: f32) -> Option<Loc> {
+        let page = self.pages.get(index)?;
+        if y <= 0.0 || self.right_column_x != 0 {
+            return Some(page.start);
+        }
+        let row = page.lines.partition_point(|line| line.y + line.height <= y);
+        let Some(line) = page.lines.get(row).or_else(|| page.lines.last()) else {
+            return Some(page.start);
+        };
+        Some(Loc {
+            chapter: self.chapter,
+            para: line.para,
+            off: line.start,
+        })
+    }
+
+    /// Raster position of a saved character after pagination or a width change.
+    pub fn line_top(&self, index: usize, loc: Loc) -> Option<f32> {
+        let page = self.pages.get(index)?;
+        if self.right_column_x != 0 || loc == page.start {
+            return Some(0.0);
+        }
+        if self.page_for(loc)? != index {
+            return None;
+        }
+        let row = page
+            .lines
+            .partition_point(|line| (line.para, line.start) <= (loc.para, loc.off));
+        page.lines.get(row.checked_sub(1)?).map(|line| line.y)
+    }
+
     /// Resolve a pointer to the nearest visual glyph-cluster edge.
     pub fn hit_test(&self, index: usize, x: f32, y: f32) -> Option<Loc> {
         if !(x.is_finite() && y.is_finite()) {

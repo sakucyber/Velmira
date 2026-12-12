@@ -107,6 +107,7 @@ pub fn font_label(size: f32) -> String {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn theme_card(
     ui: &mut egui::Ui,
     palette: theme::Palette,
@@ -117,11 +118,7 @@ fn theme_card(
     selected: bool,
 ) -> Option<String> {
     let mut chosen = None;
-    let card_width = if cfg!(target_os = "android") {
-        ((ui.max_rect().width() - 2.0 * ui.spacing().item_spacing.x) / 3.0).max(44.0)
-    } else {
-        92.0
-    };
+    let card_width = 92.0;
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(card_width, 78.0), egui::Sense::click());
     ui.painter().rect_filled(rect, 10, palette.surface);
@@ -194,6 +191,31 @@ fn theme_cards(
                 Color32::from_rgb(216, 213, 207),
             ),
         ] {
+            #[cfg(target_os = "android")]
+            {
+                let current = paper
+                    .as_deref()
+                    .unwrap_or(if night { "dark" } else { "paper" });
+                let width = (ui.max_rect().width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
+                let selected = current == value;
+                let border = if selected {
+                    palette.accent
+                } else {
+                    palette.line
+                };
+                let button =
+                    egui::Button::new(RichText::new(label).size(15.0).strong().color(text))
+                        .fill(swatch)
+                        .stroke(egui::Stroke::new(
+                            if selected { 2.5 } else { 1.0_f32 },
+                            border,
+                        ))
+                        .corner_radius(12);
+                if ui.add_sized([width, 52.0], button).clicked() {
+                    action = Some(value.to_owned());
+                }
+            }
+            #[cfg(not(target_os = "android"))]
             if let Some(chosen) = theme_card(
                 ui,
                 palette,
@@ -213,6 +235,7 @@ fn theme_cards(
     action
 }
 
+#[cfg(not(target_os = "android"))]
 fn caption(ui: &mut egui::Ui, palette: theme::Palette, label: &str) {
     ui.label(RichText::new(label).size(12.0).color(palette.muted));
 }
@@ -230,6 +253,7 @@ fn shortcut_hint(ui: &mut egui::Ui, palette: theme::Palette, chinese: bool) {
 
 /// `ui::segmented` lays its buttons out along the parent's layout direction, so
 /// it always needs a horizontal wrapper.
+#[cfg(not(target_os = "android"))]
 fn choice_row<T: PartialEq + Copy>(
     ui: &mut egui::Ui,
     palette: theme::Palette,
@@ -239,6 +263,66 @@ fn choice_row<T: PartialEq + Copy>(
 ) -> bool {
     ui.horizontal(|ui| crate::ui::segmented(ui, palette, tokens, options, selected))
         .inner
+}
+
+#[cfg(target_os = "android")]
+fn font_controls(ui: &mut egui::Ui, palette: theme::Palette, size: &mut f32) -> bool {
+    let old = *size;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().button_padding.x = 6.0;
+        ui.label(RichText::new("字号").size(15.0).color(palette.ink));
+        ui.label(
+            RichText::new(font_label(*size))
+                .size(15.0)
+                .strong()
+                .color(palette.accent),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_enabled(
+                    *size != DEFAULT_FONT,
+                    egui::Button::new(RichText::new("恢复默认").color(palette.accent)).frame(false),
+                )
+                .clicked()
+            {
+                *size = DEFAULT_FONT;
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        let button = |ui: &mut egui::Ui, label, enabled| {
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(RichText::new(label).size(19.0).color(palette.ink))
+                    .fill(palette.surface2)
+                    .corner_radius(12)
+                    .min_size(egui::vec2(48.0, 44.0)),
+            )
+            .clicked()
+        };
+        if button(ui, "A-", *size > MIN_FONT) {
+            *size = snap_font(*size - 1.0);
+        }
+        ui.spacing_mut().slider_width =
+            (ui.available_width() - 48.0 - 2.0 * ui.spacing().item_spacing.x).max(44.0);
+        ui.visuals_mut().widgets.inactive.bg_fill = palette.line;
+        ui.visuals_mut().selection.bg_fill = palette.accent;
+        let mut tenths = (*size * 10.0).round() as i32;
+        if ui
+            .add(
+                egui::Slider::new(&mut tenths, 120..=480)
+                    .show_value(false)
+                    .trailing_fill(true),
+            )
+            .changed()
+        {
+            *size = tenths as f32 / 10.0;
+        }
+        if button(ui, "A+", *size < MAX_FONT) {
+            *size = snap_font(*size + 1.0);
+        }
+    });
+    *size != old
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -259,43 +343,62 @@ pub fn show(
     #[cfg(target_os = "android")]
     let tokens = theme::Tokens::android(1.0);
     let mut action = theme_cards(ui, palette, night, paper).map(Action::Paper);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("12 – 48 px").color(palette.muted));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(font_label(*font_size)).color(palette.accent));
+    #[cfg(target_os = "android")]
+    if font_controls(ui, palette, font_size) {
+        action = Some(Action::Font(*font_size));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("12 – 48 px").color(palette.muted));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(font_label(*font_size)).color(palette.accent));
+            });
         });
-    });
-    ui.horizontal(|ui| {
-        let mut step = ((*font_size - MIN_FONT) * 10.0).round().clamp(0.0, 360.0) as i32;
-        let width = (ui.available_width() - 104.0).max(80.0);
-        ui.spacing_mut().slider_width = width;
-        ui.visuals_mut().widgets.inactive.bg_fill = palette.line;
-        ui.visuals_mut().selection.bg_fill = palette.accent;
-        let changed = ui
-            .add_sized(
-                [width, tokens.control_height],
-                egui::Slider::new(&mut step, 0..=360)
-                    .step_by(1.0)
-                    .trailing_fill(true)
-                    .show_value(false),
-            )
-            .changed();
-        if changed {
-            *font_size = MIN_FONT + step as f32 / 10.0;
-            action = Some(Action::Font(*font_size));
-        }
-        if ui.button("恢复默认").clicked() {
-            *font_size = DEFAULT_FONT;
-            action = Some(Action::Font(DEFAULT_FONT));
-        }
-    });
+        ui.horizontal(|ui| {
+            let mut step = ((*font_size - MIN_FONT) * 10.0).round().clamp(0.0, 360.0) as i32;
+            let width = (ui.available_width() - 104.0).max(80.0);
+            ui.spacing_mut().slider_width = width;
+            ui.visuals_mut().widgets.inactive.bg_fill = palette.line;
+            ui.visuals_mut().selection.bg_fill = palette.accent;
+            let changed = ui
+                .add_sized(
+                    [width, tokens.control_height],
+                    egui::Slider::new(&mut step, 0..=360)
+                        .step_by(1.0)
+                        .trailing_fill(true)
+                        .show_value(false),
+                )
+                .changed();
+            if changed {
+                *font_size = MIN_FONT + step as f32 / 10.0;
+                action = Some(Action::Font(*font_size));
+            }
+            if ui.button("恢复默认").clicked() {
+                *font_size = DEFAULT_FONT;
+                action = Some(Action::Font(DEFAULT_FONT));
+            }
+        });
+    }
+    #[cfg(not(target_os = "android"))]
     caption(ui, palette, "翻页方式");
+    #[cfg(target_os = "android")]
+    let modes = [
+        (PageStyle::Page, "左右"),
+        (PageStyle::Scroll, "上下"),
+        (PageStyle::Continuous, "连续"),
+    ];
+    #[cfg(not(target_os = "android"))]
     let modes = [
         (PageStyle::Page, "左右翻页"),
         (PageStyle::Scroll, "上下翻页"),
         (PageStyle::Continuous, "连续滚动"),
     ];
-    if choice_row(ui, palette, tokens, &modes, page_style) {
+    #[cfg(target_os = "android")]
+    let changed = crate::mobile_ui::choice_row(ui, palette, tokens, "翻页", &modes, page_style);
+    #[cfg(not(target_os = "android"))]
+    let changed = choice_row(ui, palette, tokens, &modes, page_style);
+    if changed {
         action = Some(Action::PageStyle(*page_style));
     }
     #[cfg(not(target_os = "android"))]
@@ -307,16 +410,41 @@ pub fn show(
             action = Some(Action::FitWidth(true));
         }
     });
-    caption(ui, palette, "行距");
-    if choice_row(ui, palette, tokens, &LineSpacing::ALL, line_spacing) {
-        action = Some(Action::LineSpacing(*line_spacing));
-    }
-    caption(ui, palette, "页宽");
-    if choice_row(ui, palette, tokens, &PageWidth::ALL, page_width) {
-        action = Some(Action::PageWidth(*page_width));
-    }
     #[cfg(target_os = "android")]
-    caption(ui, palette, "轻点中央显示工具栏，长按正文选字。");
+    {
+        if crate::mobile_ui::choice_row(
+            ui,
+            palette,
+            tokens,
+            "行距",
+            &LineSpacing::ALL,
+            line_spacing,
+        ) {
+            action = Some(Action::LineSpacing(*line_spacing));
+        }
+        if crate::mobile_ui::choice_row(ui, palette, tokens, "页宽", &PageWidth::ALL, page_width)
+        {
+            action = Some(Action::PageWidth(*page_width));
+        }
+        let hint = match page_style {
+            PageStyle::Page => "左右滑动翻页，轻点中央打开工具栏",
+            PageStyle::Scroll => "上下滑动翻页，轻点中央打开工具栏",
+            PageStyle::Continuous => "上下滑动阅读，到章末再上滑进入下一章",
+        };
+        ui.add_space(4.0);
+        ui.label(RichText::new(hint).size(13.0).color(palette.muted));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        caption(ui, palette, "行距");
+        if choice_row(ui, palette, tokens, &LineSpacing::ALL, line_spacing) {
+            action = Some(Action::LineSpacing(*line_spacing));
+        }
+        caption(ui, palette, "页宽");
+        if choice_row(ui, palette, tokens, &PageWidth::ALL, page_width) {
+            action = Some(Action::PageWidth(*page_width));
+        }
+    }
     #[cfg(not(target_os = "android"))]
     if chinese {
         shortcut_hint(ui, palette, chinese);

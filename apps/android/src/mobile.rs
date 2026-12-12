@@ -85,6 +85,7 @@ pub(crate) struct Library {
     listing: bool,
     shelf_filter: ShelfFilter,
     managed_book: Option<BookSummary>,
+    recent: Option<BookSummary>,
     opening: Option<Opening>,
     returning: Option<Returning>,
     picking: bool,
@@ -158,6 +159,7 @@ impl Library {
             listing: false,
             shelf_filter: ShelfFilter::default(),
             managed_book: None,
+            recent: None,
             opening: None,
             returning: None,
             picking: false,
@@ -201,7 +203,20 @@ impl Library {
         }
     }
 
+    fn recent_filter() -> ShelfFilter {
+        ShelfFilter {
+            sort: ShelfSort::LastRead,
+            ..Default::default()
+        }
+    }
+
     fn list_shelf(&mut self, offset: u32) {
+        if offset == 0 && self.shelf_filter == ShelfFilter::default() {
+            self.send(Command::ListShelf {
+                offset: 0,
+                filter: Self::recent_filter(),
+            });
+        }
         if offset == 0 || !self.listing {
             self.listing = self.send(Command::ListShelf {
                 offset,
@@ -345,6 +360,14 @@ impl Library {
                 }
                 self.more = has_more;
             }
+            Event::Shelf {
+                offset: 0,
+                filter,
+                books,
+                ..
+            } if filter == Self::recent_filter() && self.shelf_filter == ShelfFilter::default() => {
+                self.recent = books.into_iter().find(|book| book.progress.is_some());
+            }
             Event::BookUpdated { .. } => self.list_shelf(0),
             Event::CoverRead {
                 book_id,
@@ -379,6 +402,7 @@ impl Library {
                 }
                 let id = book.id.clone();
                 self.comic.close();
+                self.recent = Some(book.clone());
                 self.reader.open(book, toc, chapter_index, chapter);
                 self.bookmarks.clear();
                 self.more_bookmarks = false;
@@ -397,6 +421,7 @@ impl Library {
                     opening.loaded = true;
                 }
                 self.reader.close();
+                self.recent = Some(book.clone());
                 self.comic.open(book, page);
             }
             Event::ChapterRead {
@@ -474,6 +499,9 @@ impl Library {
                 self.hits = hits;
             }
             Event::ProgressSaved { book_id, loc } => {
+                if let Some(book) = self.recent.as_mut().filter(|book| book.id == book_id) {
+                    book.progress = Some(loc);
+                }
                 if let Some(book) = self.books.iter_mut().find(|book| book.id == book_id) {
                     book.progress = Some(loc);
                 }
@@ -593,6 +621,31 @@ impl Library {
                 self.list_shelf(0);
             }
         });
+        if self.shelf_filter == ShelfFilter::default()
+            && !self.books.is_empty()
+            && ui.available_height() > 290.0
+        {
+            if let Some(book) = self.recent.as_ref() {
+                if let Some(loc) = book.progress {
+                    let unit = if book.format == BookFormat::Cbz {
+                        "页"
+                    } else {
+                        "章"
+                    };
+                    let detail = format!(
+                        "第 {} {} · 共 {} {}",
+                        loc.chapter + 1,
+                        unit,
+                        book.chapter_count,
+                        unit
+                    );
+                    let response = mobile_ui::resume_card(ui, p, &book.title, &detail);
+                    if response.clicked() {
+                        self.open(book.id.clone(), Some(response.rect));
+                    }
+                }
+            }
+        }
         if self.books.is_empty() {
             let (title, message) = if self.listing || !self.ready {
                 ("正在打开书库", "正在读取本地书籍…")
@@ -618,6 +671,7 @@ impl Library {
             }
         }
 
+        ui.add_space(8.0);
         let width = ui.available_width();
         let columns = ((width + 14.0) / 126.0).floor().max(1.0) as usize;
         let card = ((width - 14.0 * (columns.saturating_sub(1) as f32)) / columns as f32)
@@ -627,14 +681,14 @@ impl Library {
         let mut manage = None;
         egui::ScrollArea::vertical().show_rows(
             ui,
-            cover.y + 73.0,
+            cover.y + 104.0,
             self.books.len().div_ceil(columns),
             |ui, rows| {
                 for row in rows {
                     ui.horizontal_top(|ui| {
                         for book in self.books.iter().skip(row * columns).take(columns) {
                             ui.allocate_ui_with_layout(
-                                egui::vec2(card, cover.y + 73.0),
+                                egui::vec2(card, cover.y + 104.0),
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
                                     let cover = self.covers.show_at(ui, &self.store, book, cover);
@@ -660,6 +714,7 @@ impl Library {
                                         ));
                                     }
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().button_padding.x = 4.0;
                                         ui.label(
                                             RichText::new(
                                                 book.format.as_str().to_ascii_uppercase(),
@@ -669,7 +724,7 @@ impl Library {
                                         );
                                         if ui
                                             .add_sized(
-                                                [43.0, 38.0],
+                                                [56.0, 44.0],
                                                 egui::Button::new("管理").frame(false),
                                             )
                                             .clicked()
@@ -941,6 +996,7 @@ impl Library {
                 let mut close = false;
                 ui.horizontal(|ui| {
                     if tabs {
+                        ui.spacing_mut().button_padding.x = 3.0;
                         let width = ((ui.available_width() - 4.0 * ui.spacing().item_spacing.x)
                             / 5.0)
                             .max(1.0);
@@ -1017,7 +1073,7 @@ impl Library {
                     self.marks(ui);
                 } else {
                     egui::ScrollArea::vertical()
-                        .id_salt(("drawer-body", tab))
+                        .id_salt(("drawer-body", tab, self.reader.is_open()))
                         .max_height(ui.available_height().max(0.0))
                         .min_scrolled_height(0.0)
                         .auto_shrink([false, false])
@@ -1026,7 +1082,9 @@ impl Library {
                 close
             },
         );
-        self.sheet_detent = response.detent;
+        if self.drawer == Some(tab) {
+            self.sheet_detent = response.detent;
+        }
         if response.close {
             self.dismiss_drawer();
         }
@@ -1275,23 +1333,11 @@ impl Library {
 
     fn reader_settings(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui.visuals().dark_mode);
-        let mode = if self.night {
-            "界面主题 · 夜间"
-        } else {
-            "界面主题 · 日间"
-        };
-        if mobile_ui::list_row(ui, "night", mode, p.ink, p.surface2).clicked() {
-            self.night = !self.night;
-            theme::apply_with_tokens(ui.ctx(), self.night, theme::Tokens::android(1.0));
-            let font = self.reader.preferences().0;
-            self.reader.apply_preferences(font, None);
-        }
         if self.reader.is_open() {
             let (mut font, paper) = self.reader.preferences();
             let mut paper = paper.map(str::to_owned);
             let (mut line_spacing, mut page_width) = self.reader.layout();
             let mut page_style = self.reader.page_style();
-            ui.add_space(12.0);
             match crate::reading_preferences::show(
                 ui,
                 self.night,
@@ -1319,6 +1365,18 @@ impl Library {
                     self.reader.apply_layout(line_spacing, width);
                 }
                 None => {}
+            }
+        } else {
+            let mode = if self.night {
+                "界面主题 · 夜间"
+            } else {
+                "界面主题 · 日间"
+            };
+            if mobile_ui::list_row(ui, "night", mode, p.ink, p.surface2).clicked() {
+                self.night = !self.night;
+                theme::apply_with_tokens(ui.ctx(), self.night, theme::Tokens::android(1.0));
+                let font = self.reader.preferences().0;
+                self.reader.apply_preferences(font, None);
             }
         }
         ui.add_space(12.0);
@@ -1710,6 +1768,7 @@ impl Library {
                 );
                 if self.reader.is_open() {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().button_padding.x = 3.0;
                         let width = ((ui.available_width() - 4.0 * ui.spacing().item_spacing.x)
                             / 5.0)
                             .max(1.0);

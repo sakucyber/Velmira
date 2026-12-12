@@ -51,11 +51,25 @@ pub fn segmented<T: PartialEq + Copy>(
             } else {
                 palette.ink
             };
-            let response = ui.add(
-                egui::Button::selectable(is_selected, RichText::new(*label).color(color))
-                    .corner_radius(tokens.radius_sm)
-                    .min_size(egui::vec2(width, tokens.control_height)),
-            );
+            let button = egui::Button::selectable(is_selected, RichText::new(*label).color(color))
+                .corner_radius(tokens.radius_sm)
+                .min_size(egui::vec2(width, tokens.control_height));
+            #[cfg(target_os = "android")]
+            let button = button
+                .fill(if is_selected {
+                    palette.accent_weak
+                } else {
+                    palette.surface2
+                })
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if is_selected {
+                        palette.accent
+                    } else {
+                        palette.surface
+                    },
+                ));
+            let response = ui.add(button);
             if response.clicked() && !is_selected {
                 *selected = *value;
                 changed = true;
