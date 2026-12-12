@@ -20,8 +20,9 @@ pub struct PairingCode {
 pub struct SettingsState {
     pub font_size: f32,
     pub paper: Option<String>,
-    pub page_style: reading_preferences::PageStyle,
     pub fit_width: bool,
+    pub line_spacing: reading_preferences::LineSpacing,
+    pub page_width: reading_preferences::PageWidth,
     pub nav_expanded: bool,
     pub compact_shelf: bool,
     pub reader_sidebar_open: bool,
@@ -36,12 +37,15 @@ impl SettingsState {
         nav_expanded: bool,
         compact_shelf: bool,
         reader_sidebar_open: bool,
+        line_spacing: reading_preferences::LineSpacing,
+        page_width: reading_preferences::PageWidth,
     ) -> Self {
         Self {
             font_size,
             paper: paper.map(str::to_owned),
-            page_style: reading_preferences::PageStyle::Page,
             fit_width: false,
+            line_spacing,
+            page_width,
             nav_expanded,
             compact_shelf,
             reader_sidebar_open,
@@ -286,7 +290,15 @@ mod tests {
 
     #[test]
     fn pairing_payload_produces_a_real_qr_matrix() {
-        let mut state = SettingsState::new(19.0, Some("paper"), true, false, true);
+        let mut state = SettingsState::new(
+            19.0,
+            Some("paper"),
+            true,
+            false,
+            true,
+            reading_preferences::LineSpacing::Normal,
+            reading_preferences::PageWidth::Medium,
+        );
         state
             .set_invitation(
                 "velmira-pair:v1:192.168.1.20:7878:123456",
@@ -318,7 +330,15 @@ mod tests {
                 .or_default()
                 .push("settings-cjk".into());
             ctx.set_fonts(fonts);
-            let mut state = SettingsState::new(19.0, None, true, false, true);
+            let mut state = SettingsState::new(
+                19.0,
+                None,
+                true,
+                false,
+                true,
+                reading_preferences::LineSpacing::Normal,
+                reading_preferences::PageWidth::Medium,
+            );
             state.devices.push(Device {
                 name: "已配对设备 · 01234567".into(),
                 id: Some("0123456789abcdef0123456789abcdef".into()),

@@ -363,7 +363,11 @@ main,
 [data-theme="light"] .icon-sun { display: none; }
 [data-theme="dark"] .icon-moon { display: none; }
 
-@media (max-width: 56rem) {
+@media (max-width: 68rem) {
+  .nav-links { gap: 0.75rem; margin-left: 0; }
+  .nav-links a[href^="https:"] { display: none; }
+}
+@media (max-width: 58rem) {
   .nav-links { display: none; }
 }
 @media (max-width: 30rem) {
@@ -712,7 +716,7 @@ main,
 }
 .out-icon .icon { width: 1rem; height: 1rem; }
 .out-icon-rust { background: var(--rust-soft); color: var(--rust); }
-.out-text { display: grid; line-height: 1.25; }
+.out-text { display: grid; line-height: 1.25; overflow-wrap: anywhere; }
 .out-text strong { font-size: 0.82rem; }
 .out-text small { color: var(--ink-3); font-size: 0.7rem; }
 
@@ -1026,6 +1030,7 @@ main,
 .pipe-arrow { width: 0.95rem; height: 0.95rem; color: var(--tone); }
 .pipe-step { display: grid; gap: 0.4rem; justify-items: center; }
 .pipe-tag {
+  overflow-wrap: anywhere;
   color: var(--ink-3);
   font-size: 0.66rem;
   font-weight: 700;
@@ -1082,12 +1087,16 @@ main,
   background: var(--surface);
 }
 
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (min-width: 60rem) and (max-width: 74rem) {
   .pipe { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; }
   .pipe-arrow { display: none; }
 }
 @media (max-width: 34rem) {
   .fig-formats { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 22rem) {
+  .win-dots { display: none; }
+  .pair-code { gap: 0.1rem; padding-inline: 0.15rem; }
 }
 @media (max-width: 26rem) {
   .pair { gap: 0.5rem; }
@@ -1149,7 +1158,7 @@ main,
 
 /* ---------- Downloads ---------- */
 
-.panel {
+.download-panel {
   padding: clamp(1.15rem, 3.5vw, 2.5rem);
   border: 1px solid var(--line);
   border-radius: var(--radius-xl);
@@ -1158,7 +1167,7 @@ main,
     var(--surface);
   box-shadow: var(--shadow-card);
 }
-.panel .section-head { margin-bottom: 1.75rem; }
+.download-panel .section-head { margin-bottom: 1.75rem; }
 
 .platforms {
   display: grid;

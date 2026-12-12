@@ -1,3 +1,4 @@
+use crate::reading_preferences::{PageStyle, PageWidth};
 use crate::workers::{Flip, LayoutCommand, LayoutWorker};
 use crossbeam_channel::{bounded, Receiver, TryRecvError, TrySendError};
 use eframe::egui::{self, Color32, ColorImage, Key, PointerButton, TextureHandle, TextureOptions};
@@ -12,6 +13,14 @@ const DEFAULT_FONT_SIZE: f32 = 19.0;
 
 fn page_surface_id() -> egui::Id {
     egui::Id::new("reader-page-surface")
+}
+
+fn nearby_pages(page: usize, count: usize, style: PageStyle) -> impl Iterator<Item = usize> {
+    let radius = usize::from(style == PageStyle::Continuous);
+    std::iter::once(page).chain(
+        (page.saturating_sub(radius)..(page + radius + 1).min(count))
+            .filter(move |index| *index != page),
+    )
 }
 
 struct ReadingBook {
@@ -36,6 +45,32 @@ struct Request {
 struct ChapterRequest {
     index: u32,
     request: Request,
+}
+
+/// Only the current page and its two neighbours need GPU textures. The
+/// existing layout worker rasterizes neighbours without moving the bookmark.
+#[derive(Default)]
+struct ScrollPages {
+    offset: f32,
+    neighbours: Vec<(usize, TextureHandle)>,
+    loading: Option<u64>,
+    prefetch_failed: bool,
+    restore: Option<f32>,
+    moved: bool,
+    velocity: f32,
+}
+
+impl ScrollPages {
+    fn coast(&mut self, dt: f32) -> f32 {
+        // Exponential decay keeps travel consistent across refresh rates.
+        let old = self.velocity;
+        self.velocity *= (-7.5 * dt.clamp(0.0, 0.05)).exp();
+        let distance = (old - self.velocity) / 7.5;
+        if self.velocity.abs() < 24.0 {
+            self.velocity = 0.0;
+        }
+        distance
+    }
 }
 
 struct PageTurn {
@@ -67,6 +102,13 @@ struct TouchGesture {
     active: Vec<(egui::TouchDeviceId, egui::TouchId)>,
     start: Option<egui::Pos2>,
     tap: Option<egui::Pos2>,
+    last_y: Option<f32>,
+    motion: Option<egui::emath::History<f32>>,
+    scroll_delta: f32,
+    suppress_tap: bool,
+    began_at_first: bool,
+    began_at_last: bool,
+    style: PageStyle,
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -183,6 +225,15 @@ pub struct Shown {
     pub raster_ms: f64,
 }
 
+/// What the floating reader bar asked the shell to do. The reader owns the
+/// page, the shell owns the sidebar and the bookmarks, so the bar only reports.
+#[cfg(not(target_os = "android"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BarRequests {
+    pub contents: bool,
+    pub bookmark: bool,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct PageGeometry {
     page: PageBox,
@@ -190,21 +241,38 @@ struct PageGeometry {
     gutter: Option<u32>,
 }
 
+fn mobile_margin(width: f32, choice: PageWidth) -> f32 {
+    match choice {
+        PageWidth::Narrow => (width * 0.11).clamp(28.0, 72.0),
+        PageWidth::Medium => (width * 0.05).clamp(16.0, 28.0),
+        PageWidth::Wide => (width * 0.025).clamp(8.0, 16.0),
+    }
+}
+
 impl PageGeometry {
-    fn new(available: egui::Vec2, font: f32, density: f32) -> Self {
+    fn new(
+        available: egui::Vec2,
+        font: f32,
+        density: f32,
+        spacing: crate::reading_preferences::LineSpacing,
+        width: crate::reading_preferences::PageWidth,
+    ) -> Self {
         let gutter = (available.x * 0.055).clamp(44.0, 112.0);
         let double = available.x >= 1120.0_f32.max(font * 46.0);
-        let column_width = (font * 39.0).clamp(610.0, 950.0);
-        let width = if double {
+        let (low, high) = width.clamp();
+        let column_width = (font * width.em()).clamp(low, high);
+        let page_width = if double {
             column_width * 2.0 + gutter
         } else {
             column_width
         };
-        let size = egui::vec2(available.x.min(width), available.y).max(egui::Vec2::splat(104.0));
+        let size =
+            egui::vec2(available.x.min(page_width), available.y).max(egui::Vec2::splat(104.0));
         // Keep native raster buffers within the paginator's pixel budget on
         // high-DPI / ultrawide displays without reducing the logical viewport.
         let scale = density
-            .clamp(1.0, 2.0)
+            .clamp(1.0, 3.0)
+            .min(128.0 / font)
             .min(4096.0 / size.x.max(size.y))
             .min((4_194_304.0 / (size.x * size.y)).sqrt());
         Self {
@@ -212,7 +280,7 @@ impl PageGeometry {
                 width: (size.x * scale).floor(),
                 height: (size.y * scale).floor(),
                 font_size: font * scale,
-                line_height: font * 1.55 * scale,
+                line_height: font * spacing.factor() * scale,
             },
             scale,
             gutter: double.then_some((gutter * scale).round() as u32),
@@ -235,6 +303,8 @@ pub struct Reader {
     layout_worker_failed: bool,
     texture: Option<(TextureHandle, Theme)>,
     turn: Option<PageTurn>,
+    page_style: PageStyle,
+    scroll: ScrollPages,
     page: usize,
     page_count: usize,
     theme: Option<Theme>,
@@ -242,6 +312,8 @@ pub struct Reader {
     #[cfg(not(target_os = "android"))]
     theme_changed: bool,
     font_px: f32,
+    line_spacing: crate::reading_preferences::LineSpacing,
+    page_width: crate::reading_preferences::PageWidth,
     missing_glyphs: usize,
     unsaved: Option<Loc>,
     first_page: bool,
@@ -258,6 +330,8 @@ pub struct Reader {
     #[cfg(target_os = "android")]
     tapped_annotation: Option<Annotation>,
     tools_requested: bool,
+    #[cfg(not(target_os = "android"))]
+    bar_requests: BarRequests,
 }
 
 impl Reader {
@@ -295,6 +369,8 @@ impl Reader {
             layout_worker_failed: false,
             texture: None,
             turn: None,
+            page_style: PageStyle::default(),
+            scroll: ScrollPages::default(),
             page: 0,
             page_count: 0,
             theme: None,
@@ -302,6 +378,8 @@ impl Reader {
             #[cfg(not(target_os = "android"))]
             theme_changed: false,
             font_px: DEFAULT_FONT_SIZE,
+            line_spacing: crate::reading_preferences::LineSpacing::default(),
+            page_width: crate::reading_preferences::PageWidth::default(),
             missing_glyphs: 0,
             unsaved: None,
             first_page: true,
@@ -318,6 +396,8 @@ impl Reader {
             #[cfg(target_os = "android")]
             tapped_annotation: None,
             tools_requested: false,
+            #[cfg(not(target_os = "android"))]
+            bar_requests: BarRequests::default(),
         }
     }
 
@@ -459,6 +539,33 @@ impl Reader {
         (self.font_px, theme)
     }
 
+    /// The reader's two layout choices, kept in sync with the settings panel.
+    pub fn layout(
+        &self,
+    ) -> (
+        crate::reading_preferences::LineSpacing,
+        crate::reading_preferences::PageWidth,
+    ) {
+        (self.line_spacing, self.page_width)
+    }
+
+    /// Title of the chapter currently rendered.
+    pub fn chapter_title(&self) -> &str {
+        self.book.as_ref().map_or("", |book| book.title.as_str())
+    }
+
+    /// One-based page position inside the current chapter, plus the page count.
+    pub fn page_position(&self) -> (usize, usize) {
+        (self.page + 1, self.page_count)
+    }
+
+    /// The floating bar reports sidebar and bookmark requests here; the shell
+    /// drains them once per frame.
+    #[cfg(not(target_os = "android"))]
+    pub fn take_bar_requests(&mut self) -> BarRequests {
+        std::mem::take(&mut self.bar_requests)
+    }
+
     #[cfg(not(target_os = "android"))]
     pub fn take_theme_change(&mut self) -> Option<Option<&'static str>> {
         self.theme_changed.then(|| {
@@ -468,11 +575,7 @@ impl Reader {
     }
 
     pub fn apply_preferences(&mut self, font: f32, theme: Option<&str>) {
-        let size = if font.is_finite() {
-            (font.clamp(12.0, 48.0) * 10.0).round() / 10.0
-        } else {
-            DEFAULT_FONT_SIZE
-        };
+        let size = crate::reading_preferences::snap_font(font);
         if self.font_px != size {
             self.font_px = size;
             self.layout_dirty = true;
@@ -483,6 +586,49 @@ impl Reader {
             Some("dark") => Some(Theme::Night),
             _ => None,
         };
+    }
+
+    /// Apply the line spacing and column width chosen in either settings
+    /// surface. Returns `true` when the page has to be repaginated.
+    pub fn apply_layout(
+        &mut self,
+        spacing: crate::reading_preferences::LineSpacing,
+        width: crate::reading_preferences::PageWidth,
+    ) -> bool {
+        if self.line_spacing == spacing && self.page_width == width {
+            return false;
+        }
+        self.line_spacing = spacing;
+        self.page_width = width;
+        self.layout_dirty = true;
+        true
+    }
+
+    pub fn page_style(&self) -> PageStyle {
+        self.page_style
+    }
+
+    pub fn set_page_style(&mut self, style: PageStyle) {
+        if self.page_style != style {
+            if self.pending.is_none()
+                && self.running.is_none()
+                && self.chapter_request.is_none()
+                && ((self.page_style == PageStyle::Continuous && self.scroll.offset < 0.0)
+                    || (style == PageStyle::Continuous && self.layout.is_some()))
+            {
+                if let Some(loc) = self.loc() {
+                    self.pending = Some(Request {
+                        position: Flip::Keep(loc),
+                        persist_page_start: false,
+                        turn: 0,
+                    });
+                }
+            }
+            self.page_style = style;
+            self.turn = None;
+            self.scroll = ScrollPages::default();
+            self.touch = TouchGesture::default();
+        }
     }
 
     pub fn navigation_has_focus(&self, ctx: &egui::Context) -> bool {
@@ -567,9 +713,8 @@ impl Reader {
         }
         let book = self.book.as_ref()?;
         let layout = self.layout.as_ref()?;
-        let ordinal = layout
-            .illustrations(self.page)
-            .iter()
+        let ordinal = nearby_pages(self.page, self.page_count, self.page_style)
+            .flat_map(|page| layout.illustrations(page))
             .map(|item| item.ordinal)
             .find(|&ordinal| {
                 !self
@@ -633,10 +778,12 @@ impl Reader {
         if let Some((chapter, ordinal)) = self.inline.waiting.take() {
             if self.chapter_index() == chapter
                 && self.layout.as_ref().is_some_and(|layout| {
-                    layout
-                        .illustrations(self.page)
-                        .iter()
-                        .any(|item| item.ordinal == ordinal)
+                    nearby_pages(self.page, self.page_count, self.page_style).any(|page| {
+                        layout
+                            .illustrations(page)
+                            .iter()
+                            .any(|item| item.ordinal == ordinal)
+                    })
                 })
             {
                 self.inline.textures.push((ordinal, texture));
@@ -718,6 +865,7 @@ impl Reader {
         self.book = None;
         self.texture = None;
         self.turn = None;
+        self.scroll = ScrollPages::default();
         self.pending = None;
         self.running = None;
         self.chapter_request = None;
@@ -807,6 +955,7 @@ impl Reader {
             ..Loc::default()
         };
         self.turn = None;
+        self.scroll = ScrollPages::default();
         self.running = None;
         self.layout_dirty = true;
         self.pending = Some(request.request);
@@ -846,6 +995,30 @@ impl Reader {
                         .then(|| Err("Layout worker exited".into()));
                 }
             };
+            if self.scroll.loading == Some(id) {
+                self.scroll.loading = None;
+                let Ok(page) = result else {
+                    // Avoid a redraw/retry loop. A normal page turn or reflow
+                    // replaces the cache and enables prefetch again.
+                    self.scroll.prefetch_failed = true;
+                    continue;
+                };
+                if page.index.abs_diff(self.page) == 1
+                    && self
+                        .layout
+                        .as_ref()
+                        .is_some_and(|l| Arc::ptr_eq(l, &page.layout))
+                {
+                    let image = ColorImage::from_rgba_unmultiplied(
+                        [page.raster.width as usize, page.raster.height as usize],
+                        &page.raster.rgba,
+                    );
+                    let texture =
+                        ctx.load_texture("reader-neighbour", image, TextureOptions::LINEAR);
+                    self.scroll.neighbours.push((page.index, texture));
+                }
+                continue;
+            }
             let Some((active, request, theme, scale)) = self.running else {
                 continue;
             };
@@ -888,7 +1061,19 @@ impl Reader {
                 ],
                 &rendered.raster.rgba,
             );
-            if request.turn != 0 {
+            self.scroll = ScrollPages::default();
+            if self.page_style == PageStyle::Continuous
+                && matches!(request.position, Flip::Keep(_))
+                && rendered.index + 1 < rendered.count
+            {
+                // Apply after the neighbour is ready, so there is no blank strip.
+                self.scroll.restore = rendered
+                    .layout
+                    .line_top(rendered.index, target)
+                    .filter(|y| *y > 0.0)
+                    .map(|y| y / scale);
+            }
+            if request.turn != 0 && self.page_style != PageStyle::Continuous {
                 let illustrations = self.layout.as_ref().map_or_else(Vec::new, |layout| {
                     layout
                         .illustrations(self.page)
@@ -944,6 +1129,122 @@ impl Reader {
         }
     }
 
+    fn prefetch_neighbour(&mut self, ctx: &egui::Context, theme: Theme) {
+        if self.scroll.loading.is_some() || self.scroll.prefetch_failed || self.texture.is_none() {
+            return;
+        }
+        for page in [self.page + 1, self.page.wrapping_sub(1)] {
+            if page >= self.page_count || self.scroll.neighbours.iter().any(|(i, _)| *i == page) {
+                continue;
+            }
+            self.next_id = self.next_id.wrapping_add(1);
+            let cmd = LayoutCommand::Flip {
+                position: Flip::Page(page),
+                color: theme.colors().1.to_array(),
+            };
+            match self.worker.send.try_send((self.next_id, cmd)) {
+                Ok(()) => self.scroll.loading = Some(self.next_id),
+                Err(TrySendError::Full(_)) => ctx.request_repaint_after(Duration::from_millis(20)),
+                Err(TrySendError::Disconnected(_)) => {}
+            }
+            break;
+        }
+    }
+
+    /// Keep the page occupying most of the viewport as the active one.
+    /// Swapping with a prepared texture leaves the text under the finger fixed.
+    fn scroll_by(&mut self, delta: f32, height: f32) {
+        if delta == 0.0 || height <= 0.0 {
+            return;
+        }
+        let offset = (self.scroll.offset + delta).clamp(-height, height);
+        let step = if offset > 0.0 { 1 } else { -1 };
+        let neighbour = self.page.checked_add_signed(step);
+        let Some(slot) = self
+            .scroll
+            .neighbours
+            .iter()
+            .position(|(index, _)| Some(*index) == neighbour)
+        else {
+            // Stop at the chapter boundary or wait for a pending raster.
+            if self.scroll.offset * offset <= 0.0 {
+                self.scroll.offset = 0.0;
+            }
+            return;
+        };
+        self.clear_selection();
+        self.scroll.offset = offset;
+        if offset.abs() <= height * 0.5 {
+            return;
+        }
+        let (index, texture) = &mut self.scroll.neighbours[slot];
+        let Some((current, _)) = &mut self.texture else {
+            return;
+        };
+        std::mem::swap(&mut self.page, index);
+        std::mem::swap(current, texture);
+        self.scroll.offset -= step as f32 * height;
+        self.scroll
+            .neighbours
+            .retain(|(index, _)| index.abs_diff(self.page) == 1);
+        if let Some(layout) = &self.layout {
+            self.inline.textures.retain(|(id, _)| {
+                nearby_pages(self.page, self.page_count, self.page_style).any(|page| {
+                    layout
+                        .illustrations(page)
+                        .iter()
+                        .any(|item| item.ordinal == *id)
+                })
+            });
+        }
+    }
+
+    // The most visible page can start well below the top of the viewport.
+    // Moving straight to its successor would skip the remaining text. Keep
+    // a line of overlap when advancing from a partially scrolled page.
+    fn scroll_one_screen(&mut self, step: i8, height: f32, margin: f32) -> bool {
+        if self.page_style != PageStyle::Continuous
+            || self.pending.is_some()
+            || self.running.is_some()
+            || self.chapter_request.is_some()
+            || self.layout_dirty
+        {
+            return false;
+        }
+        let distance = if self.scroll.offset == 0.0 {
+            height
+        } else {
+            (height - 2.0 * margin - self.font_px * self.line_spacing.factor()).max(height * 0.5)
+        };
+        let before = (self.page, self.scroll.offset);
+        self.scroll_by(f32::from(step) * distance, height);
+        if before == (self.page, self.scroll.offset) {
+            // No cached neighbour or a chapter boundary. Use normal navigation.
+            return false;
+        }
+        self.scroll.restore = None;
+        self.remember_scroll_position(height);
+        true
+    }
+
+    fn remember_scroll_position(&mut self, height: f32) {
+        let (Some(book), Some(layout)) = (&mut self.book, &self.layout) else {
+            return;
+        };
+        let (page, top) = if self.scroll.offset < 0.0 && self.page > 0 {
+            (self.page - 1, height + self.scroll.offset)
+        } else {
+            (self.page, self.scroll.offset)
+        };
+        if let Some(loc) = layout.first_visible_line(page, top * self.render_scale) {
+            if book.summary.progress != Some(loc) {
+                book.loc = loc;
+                book.summary.progress = Some(loc);
+                self.unsaved = Some(loc);
+            }
+        }
+    }
+
     fn request_navigation(&mut self, navigation: Navigation) -> Option<(u32, bool)> {
         if navigation == Navigation::Tools {
             self.tools_requested = true;
@@ -995,101 +1296,13 @@ impl Reader {
         let chapter_count = book.summary.chapter_count.max(1);
         let current_chapter = book.chapter;
         let current_loc = book.loc;
-        #[cfg(not(target_os = "android"))]
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::Label::new(egui::RichText::new(&book.title).strong().size(20.0)).truncate(),
-            );
-            let position = if chinese {
-                format!(
-                    "第{}章 / 共{}章",
-                    book.chapter + 1,
-                    book.summary.chapter_count
-                )
-            } else {
-                format!(
-                    "Chapter {} of {}",
-                    book.chapter + 1,
-                    book.summary.chapter_count
-                )
-            };
-            ui.label(egui::RichText::new(position).size(13.0).color(p.muted));
-        });
+        // The chapter title and the reading settings live in the shell's slim
+        // reader bar and its settings popover, so the page keeps the full
+        // window height.
         let mut navigation = None;
         #[cfg(target_os = "android")]
         let keyboard_enabled = true;
         let mobile = cfg!(target_os = "android");
-        #[cfg(not(target_os = "android"))]
-        {
-            let tokens = crate::theme::Tokens::desktop();
-            crate::ui::card(ui, p, tokens, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(tr("字号", "Font"));
-                    let mut step = ((self.font_px - 12.0) * 10.0).round().clamp(0.0, 360.0) as i32;
-                    let changed = ui
-                        .add_sized(
-                            [180.0, 30.0],
-                            egui::Slider::new(&mut step, 0..=360)
-                                .step_by(1.0)
-                                .show_value(false),
-                        )
-                        .changed();
-                    if changed {
-                        self.font_px = 12.0 + step as f32 / 10.0;
-                    }
-                    let value = if (self.font_px - self.font_px.round()).abs() < 0.05 {
-                        format!("{:.0} px", self.font_px.round())
-                    } else {
-                        format!("{:.1} px", self.font_px)
-                    };
-                    ui.label(egui::RichText::new(value).color(p.muted));
-                    let reset = ui
-                        .add_enabled(
-                            (self.font_px - DEFAULT_FONT_SIZE).abs() > 0.01,
-                            egui::Button::new(tr("恢复字号", "Reset font")),
-                        )
-                        .clicked();
-                    if reset {
-                        self.font_px = DEFAULT_FONT_SIZE;
-                    }
-                    if changed || reset {
-                        self.layout_dirty = true;
-                    }
-                    let theme_response = egui::ComboBox::from_id_salt("reader-theme")
-                        .selected_text(match self.theme {
-                            None => tr("跟随应用", "Follow app"),
-                            Some(Theme::Paper) => tr("纸色", "Paper"),
-                            Some(Theme::White) => tr("浅色", "Light"),
-                            Some(Theme::Night) => tr("深色", "Dark"),
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.theme,
-                                None,
-                                tr("跟随应用", "Follow app"),
-                            );
-                            ui.selectable_value(
-                                &mut self.theme,
-                                Some(Theme::Paper),
-                                tr("纸色", "Paper"),
-                            );
-                            ui.selectable_value(
-                                &mut self.theme,
-                                Some(Theme::White),
-                                tr("浅色", "Light"),
-                            );
-                            ui.selectable_value(
-                                &mut self.theme,
-                                Some(Theme::Night),
-                                tr("深色", "Dark"),
-                            );
-                        });
-                    if theme_response.response.changed() {
-                        self.theme_changed = true;
-                    }
-                });
-            });
-        }
         if !mobile && self.missing_glyphs > 0 {
             ui.label(tr(
                 "部分文字缺少字形。请安装包含这些文字的系统字体。",
@@ -1106,16 +1319,18 @@ impl Reader {
             }
         }
         let margin = if mobile {
-            egui::vec2((available.x * 0.05).clamp(16.0, 28.0), 13.0)
+            egui::vec2(mobile_margin(available.x, self.page_width), 13.0)
         } else {
             egui::vec2((available.x * 0.04).clamp(12.0, 36.0), 14.0)
         };
-        let footer = if mobile { 34.0 } else { 48.0 };
+        let footer = if mobile { 34.0 } else { 60.0 };
         let size = egui::vec2(available.x, (available.y - footer).max(0.0));
         let geometry = PageGeometry::new(
             size - margin * 2.0,
             self.font_px,
             ui.ctx().pixels_per_point(),
+            self.line_spacing,
+            self.page_width,
         );
         if !resizing && self.screen != Some(geometry) {
             self.screen = Some(geometry);
@@ -1146,8 +1361,22 @@ impl Reader {
         let tap_area = rect;
         let response = ui.interact(tap_area, page_surface_id(), egui::Sense::click_and_drag());
         let blocked = dialog_open || egui::Popup::is_any_open(ui.ctx()) || resizing;
+        let stopping = self.scroll.velocity != 0.0 && ui.input(|i| i.pointer.any_pressed());
+        if stopping || blocked || !ui.input(|i| i.focused) {
+            self.scroll.velocity = 0.0;
+        }
         let (touch_page, touch_input) = ui.input(|input| {
             if input.focused {
+                self.touch.style = self.page_style;
+                if self.touch.active.is_empty() {
+                    self.touch.began_at_first = self.scroll.offset == 0.0 && self.page == 0;
+                    self.touch.began_at_last =
+                        self.scroll.offset == 0.0 && self.page + 1 == self.page_count;
+                }
+                if input.pointer.any_pressed() {
+                    // A tap brakes a fling. A second drag can still begin immediately.
+                    self.touch.suppress_tap = stopping;
+                }
                 self.touch.update(&input.events, tap_area, !blocked)
             } else {
                 self.touch = TouchGesture::default();
@@ -1219,6 +1448,72 @@ impl Reader {
         if navigation.is_some_and(|action| action != Navigation::Tools) && tap.is_none() {
             self.selection = None;
         }
+        if self.page_style == PageStyle::Continuous
+            && self.running.is_none()
+            && self.pending.is_none()
+            && self.chapter_request.is_none()
+            && !self.layout_dirty
+        {
+            self.prefetch_neighbour(ui.ctx(), theme);
+            if self
+                .scroll
+                .neighbours
+                .iter()
+                .any(|(idx, _)| *idx == self.page + 1)
+            {
+                if let Some(offset) = self.scroll.restore.take() {
+                    self.scroll_by(offset, rect.height());
+                }
+            }
+            let focused = ui.input(|i| i.focused);
+            #[cfg(target_os = "android")]
+            let selecting = selection_update.is_some();
+            #[cfg(not(target_os = "android"))]
+            let selecting = false;
+            let mut wheeling = false;
+            if !blocked && focused && !selecting && navigation.is_none() {
+                let wheel = if !touch_input && response.hovered() {
+                    -ui.input(|input| input.smooth_scroll_delta.y)
+                } else {
+                    0.0
+                };
+                let delta = if touch_input {
+                    self.scroll.velocity = self.touch.release_velocity(time);
+                    self.touch.scroll_delta
+                } else if wheel != 0.0 {
+                    wheeling = true;
+                    self.scroll.velocity = 0.0;
+                    wheel
+                } else {
+                    self.scroll.coast(ui.input(|i| i.stable_dt))
+                };
+                if delta != 0.0 {
+                    self.scroll.restore = None;
+                    let before = (self.page, self.scroll.offset);
+                    self.scroll_by(delta, rect.height());
+                    if (self.page, self.scroll.offset) != before {
+                        self.scroll.moved = true;
+                    } else {
+                        self.scroll.velocity = 0.0;
+                    }
+                }
+            } else {
+                self.scroll.velocity = 0.0;
+            }
+            if wheeling || self.scroll.velocity != 0.0 {
+                ui.ctx().request_repaint();
+            }
+            // One progress write when the gesture settles, never one per frame.
+            if self.scroll.moved
+                && (blocked
+                    || !focused
+                    || (!wheeling && self.touch.active.is_empty() && self.scroll.velocity == 0.0))
+            {
+                self.remember_scroll_position(rect.height());
+                self.scroll.moved = false;
+                ui.ctx().request_repaint();
+            }
+        }
         let copy_requested = !blocked
             && keyboard_enabled
             && (self.navigation_has_focus(ui.ctx()) || !ui.ctx().wants_keyboard_input())
@@ -1238,9 +1533,14 @@ impl Reader {
         let painter = ui.painter_at(rect);
         if let (Some(turn), Some(progress)) = (&self.turn, progress) {
             let eased = 1.0 - (1.0 - progress.clamp(0.0, 1.0)).powi(3);
-            let distance = 0.22 * rect.width() * turn.direction;
-            let outgoing = rect.translate(egui::vec2(-distance * eased, 0.0));
-            incoming = rect.translate(egui::vec2(distance * (1.0 - eased), 0.0));
+            let vertical = self.page_style == PageStyle::Scroll;
+            let distance = if vertical {
+                egui::vec2(0.0, rect.height())
+            } else {
+                egui::vec2(0.22 * rect.width(), 0.0)
+            } * turn.direction;
+            let outgoing = rect.translate(-distance * eased);
+            incoming = rect.translate(distance * (1.0 - eased));
             painter.rect_filled(rect, 0, turn.theme.colors().0);
             let old_body = text_rect(outgoing, turn.previous.size_vec2() / turn.scale, margin.y);
             painter.image(
@@ -1263,10 +1563,22 @@ impl Reader {
             } else {
                 incoming.right()
             };
-            let shadow = egui::Rect::from_center_size(
-                egui::pos2(edge, rect.center().y),
-                egui::vec2(5.0, rect.height()),
-            );
+            let shadow = if vertical {
+                let y = if turn.direction > 0.0 {
+                    incoming.top()
+                } else {
+                    incoming.bottom()
+                };
+                egui::Rect::from_center_size(
+                    egui::pos2(rect.center().x, y),
+                    egui::vec2(rect.width(), 5.0),
+                )
+            } else {
+                egui::Rect::from_center_size(
+                    egui::pos2(edge, rect.center().y),
+                    egui::vec2(5.0, rect.height()),
+                )
+            };
             painter.rect_filled(
                 shadow,
                 2.0,
@@ -1276,13 +1588,34 @@ impl Reader {
         } else {
             painter.rect_filled(rect, 0, bg);
         }
-        if let Some((texture, _)) = &self.texture {
+        self.selection_anchor = None;
+        let content_clip = if self.page_style == PageStyle::Continuous {
+            rect.shrink2(egui::vec2(0.0, margin.y))
+        } else {
+            rect
+        };
+        let current = self
+            .texture
+            .as_ref()
+            .map(|(texture, _)| (self.page, texture));
+        for (page, texture) in current.into_iter().chain(
+            self.scroll
+                .neighbours
+                .iter()
+                .map(|(index, texture)| (*index, texture)),
+        ) {
+            let shift =
+                (page as isize - self.page as isize) as f32 * rect.height() - self.scroll.offset;
+            if shift.abs() >= rect.height() {
+                continue;
+            }
+            let canvas = incoming.translate(egui::vec2(0.0, shift));
             let scale = self.render_scale;
-            let visible = text_rect(incoming, texture.size_vec2() / scale, margin.y);
+            let visible = text_rect(canvas, texture.size_vec2() / scale, margin.y);
             if let Some(layout) = &self.layout {
-                let painter = ui.painter_at(visible.intersect(rect));
+                let painter = ui.painter_at(visible.intersect(content_clip));
                 let draw = |start: Loc, end: Loc, color| {
-                    for r in layout.range_rects(self.page, (start, end)) {
+                    for r in layout.range_rects(page, (start, end)) {
                         let position = visible.min + egui::vec2(r.x, r.y) / scale;
                         let size = egui::vec2(r.width, r.height) / scale;
                         painter.rect_filled(egui::Rect::from_min_size(position, size), 2.0, color);
@@ -1317,15 +1650,14 @@ impl Reader {
                         Color32::from_rgba_unmultiplied(247, 155, 34, 155),
                     );
                 }
-                self.selection_anchor = None;
                 #[cfg(target_os = "android")]
                 {
                     let to_loc = |point: egui::Pos2| {
                         let point = (point - visible.min) * scale;
-                        layout.hit_test(self.page, point.x, point.y)
+                        layout.hit_test(page, point.x, point.y)
                     };
                     if let Some((origin, end)) = selection_update {
-                        if visible.contains(origin) {
+                        if visible.intersect(content_clip).contains(origin) {
                             if let Some((a, b)) = to_loc(origin).zip(to_loc(end)) {
                                 self.selection = Some(if a == b {
                                     let text = self
@@ -1341,14 +1673,16 @@ impl Reader {
                     }
                     let to_rect = |rect| illustration_rect(rect, visible.min, scale);
                     if self.turn.is_none() {
-                        if let Some(point) = tap.filter(|point| visible.contains(*point)) {
+                        if let Some(point) =
+                            tap.filter(|point| visible.intersect(content_clip).contains(*point))
+                        {
                             if let Some(annotation) = self.annotations.iter().rev().find(|mark| {
                                 let end = Loc {
                                     off: mark.end_off,
                                     ..mark.loc
                                 };
                                 layout
-                                    .range_rects(self.page, (mark.loc, end))
+                                    .range_rects(page, (mark.loc, end))
                                     .into_iter()
                                     .any(|rect| to_rect(rect).expand(2.0).contains(point))
                             }) {
@@ -1357,10 +1691,10 @@ impl Reader {
                             }
                         }
                     }
-                    if !self.selection_gesture.selecting {
+                    if !self.selection_gesture.selecting && self.selection_anchor.is_none() {
                         if let Some((a, b)) = self.selection {
                             self.selection_anchor = layout
-                                .range_rects(self.page, (a.min(b), a.max(b)))
+                                .range_rects(page, (a.min(b), a.max(b)))
                                 .into_iter()
                                 .map(to_rect)
                                 .reduce(egui::Rect::union);
@@ -1371,11 +1705,19 @@ impl Reader {
                 {
                     let dragging = response.dragged_by(PointerButton::Primary)
                         || response.drag_stopped_by(PointerButton::Primary);
-                    if !blocked && self.turn.is_none() && dragging && !touch_input {
+                    if !blocked
+                        && self.turn.is_none()
+                        && dragging
+                        && !touch_input
+                        && (self.page_style != PageStyle::Continuous
+                            || response
+                                .interact_pointer_pos()
+                                .is_some_and(|point| visible.contains(point)))
+                    {
                         if let Some(pointer) = response.interact_pointer_pos() {
                             let to_loc = |p: egui::Pos2| {
                                 let p = (p - visible.min) * scale;
-                                layout.hit_test(self.page, p.x, p.y)
+                                layout.hit_test(page, p.x, p.y)
                             };
                             if response.drag_started_by(PointerButton::Primary) {
                                 let origin = ui
@@ -1392,11 +1734,12 @@ impl Reader {
                     }
                     if !blocked
                         && self.turn.is_none()
+                        && self.selection_anchor.is_none()
                         && !response.dragged_by(PointerButton::Primary)
                     {
                         if let Some((a, b)) = self.selection {
                             self.selection_anchor = layout
-                                .range_rects(self.page, (a.min(b), a.max(b)))
+                                .range_rects(page, (a.min(b), a.max(b)))
                                 .into_iter()
                                 .map(|rect| illustration_rect(rect, visible.min, scale))
                                 .reduce(egui::Rect::union);
@@ -1410,7 +1753,7 @@ impl Reader {
                         Color32::from_rgba_unmultiplied(65, 134, 201, 110),
                     );
                 }
-                for item in layout.illustrations(self.page) {
+                for item in layout.illustrations(page) {
                     let slot = illustration_rect(item.rect, visible.min, scale);
                     match self
                         .inline
@@ -1439,9 +1782,10 @@ impl Reader {
                     }
                 }
             }
-            ui.painter_at(rect)
+            ui.painter_at(content_clip)
                 .image(texture.id(), visible, IMAGE_UV, Color32::WHITE);
-        } else {
+        }
+        if self.texture.is_none() {
             ui.painter_at(rect).text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -1457,67 +1801,162 @@ impl Reader {
             let fraction = (current_chapter as f32
                 + (self.page + 1) as f32 / self.page_count as f32)
                 / chapter_count as f32;
-            if mobile {
+            #[cfg(target_os = "android")]
+            {
                 let percent = if fraction * 100.0 < 0.1 {
                     "<0.1%".into()
                 } else {
                     format!("{:.1}%", fraction * 100.0)
                 };
-                let position = format!("{} / {} · {percent}", self.page + 1, self.page_count);
+                let (page, count) = self.page_position();
+                let position = format!("{page} / {count} · {percent}");
                 let status = fg.gamma_multiply(0.68);
-                let title = self.book.as_ref().map_or("", |book| book.title.as_str());
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    ui.add_sized(
-                        [(ui.available_width() - 130.0).max(1.0), 26.0],
-                        egui::Label::new(egui::RichText::new(title).size(12.0).color(status))
-                            .truncate(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(12.0);
-                        ui.label(egui::RichText::new(position).size(12.0).color(status));
-                    });
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!blocked, egui::Button::new(tr("上一页", "Previous")))
-                        .clicked()
-                    {
-                        navigation = Some(Navigation::Page(-1));
-                    }
-                    ui.label(format!("{} / {}", self.page + 1, self.page_count));
-                    if ui
-                        .add_enabled(!blocked, egui::Button::new(tr("下一页", "Next")))
-                        .clicked()
-                    {
-                        navigation = Some(Navigation::Page(1));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{:.1}%", fraction * 100.0)).color(p.muted),
-                        );
-                    });
-                });
-                let (track, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 3.0),
-                    egui::Sense::hover(),
+                // The status strip is shorter than the 44-point touch minimum.
+                // Paint it in its reserved band without allocating a button-height row.
+                let band =
+                    egui::Rect::from_min_size(rect.left_bottom(), egui::vec2(rect.width(), footer))
+                        .shrink2(egui::vec2(16.0, 0.0));
+                let font = egui::FontId::proportional(12.0);
+                let painter = ui.painter_at(band);
+                let progress = painter.text(
+                    band.right_center(),
+                    egui::Align2::RIGHT_CENTER,
+                    position,
+                    font.clone(),
+                    status,
                 );
-                ui.painter().rect_filled(track, 1.5, p.line);
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(
-                        track.min,
-                        egui::vec2(track.width() * fraction.clamp(0.0, 1.0), track.height()),
-                    ),
-                    1.5,
-                    p.accent,
+                let mut title_band = band;
+                title_band.max.x = (progress.left() - 12.0).max(band.left());
+                ui.painter_at(title_band).text(
+                    title_band.left_center(),
+                    egui::Align2::LEFT_CENTER,
+                    self.chapter_title(),
+                    font,
+                    status,
                 );
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                // A floating bar over the reserved footer band, so the page
+                // keeps its full height and nothing covers the text.
+                let band = egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.bottom() + 6.0),
+                    egui::pos2(rect.right(), rect.bottom() + footer - 6.0),
+                );
+                let width = (band.width() * 0.56).clamp(320.0, 560.0);
+                let pill =
+                    egui::Rect::from_center_size(band.center(), egui::vec2(width, band.height()));
+                let inner = pill.shrink2(egui::vec2(10.0, 0.0));
+                let tone = if blocked { p.line } else { p.muted };
+                let mut requests = BarRequests::default();
+                let mut turn = 0i8;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0_f32, p.line))
+                        .corner_radius(pill.height() / 2.0)
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 6],
+                            blur: 18,
+                            spread: 0,
+                            color: Color32::from_black_alpha(if night { 92 } else { 32 }),
+                        })
+                        .outer_margin(egui::Margin::symmetric(10, 0))
+                        .show(ui, |ui| {
+                            ui.set_height(pill.height());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                if crate::icons::button(
+                                    ui,
+                                    crate::icons::Icon::ChevronLeft,
+                                    tone,
+                                    18.0,
+                                    tr("上一页", "Previous"),
+                                )
+                                .clicked()
+                                    && !blocked
+                                {
+                                    turn = -1;
+                                }
+                                let track_width = (ui.available_width() - 152.0).clamp(40.0, 400.0);
+                                ui.add_space(4.0);
+                                crate::ui::progress_bar(ui, p, track_width, fraction);
+                                ui.add_space(4.0);
+                                if crate::icons::button(
+                                    ui,
+                                    crate::icons::Icon::ChevronRight,
+                                    tone,
+                                    18.0,
+                                    tr("下一页", "Next"),
+                                )
+                                .clicked()
+                                    && !blocked
+                                {
+                                    turn = 1;
+                                }
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} / {}",
+                                        self.page + 1,
+                                        self.page_count
+                                    ))
+                                    .size(12.0)
+                                    .color(tone),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if crate::icons::button(
+                                            ui,
+                                            crate::icons::Icon::Bookmark,
+                                            tone,
+                                            18.0,
+                                            tr("书签", "Bookmark"),
+                                        )
+                                        .clicked()
+                                            && !blocked
+                                        {
+                                            requests.bookmark = true;
+                                        }
+                                        if crate::icons::button(
+                                            ui,
+                                            crate::icons::Icon::Contents,
+                                            tone,
+                                            18.0,
+                                            tr("目录", "Contents"),
+                                        )
+                                        .clicked()
+                                            && !blocked
+                                        {
+                                            requests.contents = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                });
+                if turn != 0 {
+                    navigation = Some(Navigation::Page(turn));
+                }
+                if requests != BarRequests::default() {
+                    self.bar_requests = requests;
+                }
             }
         }
         let chapter = if resizing || dialog_open {
             None
         } else {
-            navigation.and_then(|navigation| self.request_navigation(navigation))
+            match navigation {
+                Some(Navigation::Page(step))
+                    if self.scroll_one_screen(step, rect.height(), margin.y) =>
+                {
+                    ui.ctx().request_repaint();
+                    None
+                }
+                Some(action) => self.request_navigation(action),
+                None => None,
+            }
         };
         if self.pending.is_some() && !resizing && !self.inline.awaiting_list {
             ui.ctx().request_repaint();
@@ -1610,6 +2049,29 @@ fn paint_illustration(
 }
 
 impl TouchGesture {
+    // Android can batch touch events and remove the pointer on release. Sample
+    // the final touch position once per frame, including the lift itself.
+    fn release_velocity(&mut self, time: f64) -> f32 {
+        let Some(y) = self.last_y.or_else(|| self.start.map(|pos| pos.y)) else {
+            self.motion = None;
+            return 0.0;
+        };
+        let samples = self
+            .motion
+            .get_or_insert_with(|| egui::emath::History::new(0..16, 0.12));
+        samples.add(time, y);
+        if !self.active.is_empty() {
+            return 0.0;
+        }
+        self.last_y = None;
+        let speed = -samples.velocity().unwrap_or_default();
+        if samples.duration() >= 0.01 && speed.abs() > 340.0 {
+            speed.clamp(-2000.0, 2000.0)
+        } else {
+            0.0
+        }
+    }
+
     fn update(
         &mut self,
         events: &[egui::Event],
@@ -1619,8 +2081,10 @@ impl TouchGesture {
         let mut saw_touch = !self.active.is_empty();
         let mut page = None;
         self.tap = None;
+        self.scroll_delta = 0.0;
         if !enabled {
             self.start = None;
+            self.last_y = None;
         }
         for event in events {
             let egui::Event::Touch {
@@ -1635,8 +2099,22 @@ impl TouchGesture {
             };
             saw_touch = true;
             let key = (*device_id, *id);
+            if self.style == PageStyle::Continuous
+                && matches!(phase, egui::TouchPhase::Move | egui::TouchPhase::End)
+            {
+                if let Some(start) = self.start {
+                    let delta = *pos - start;
+                    if self.last_y.is_some()
+                        || (delta.y.abs() > 10.0 && delta.y.abs() > delta.x.abs())
+                    {
+                        self.scroll_delta += self.last_y.replace(pos.y).unwrap_or(start.y) - pos.y;
+                    }
+                }
+            }
             match phase {
                 egui::TouchPhase::Start => {
+                    self.motion = None;
+                    self.last_y = None;
                     self.start = (enabled && self.active.is_empty() && canvas.contains(*pos))
                         .then_some(*pos);
                     if !self.active.contains(&key) {
@@ -1644,15 +2122,36 @@ impl TouchGesture {
                     }
                 }
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    if *phase == egui::TouchPhase::Cancel {
+                        self.last_y = None;
+                        self.scroll_delta = 0.0;
+                    }
                     if let Some(index) = self.active.iter().position(|&known| known == key) {
                         self.active.swap_remove(index);
                         if let Some(start) = self.start.take() {
                             let delta = *pos - start;
                             if *phase == egui::TouchPhase::End {
-                                if delta.x.abs() >= 46.0 && delta.x.abs() > 1.3 * delta.y.abs() {
-                                    page =
-                                        Some(Navigation::Page(if delta.x < 0.0 { 1 } else { -1 }));
-                                } else if delta.length() < 10.0 && canvas.contains(*pos) {
+                                let (along, across) = match self.style {
+                                    PageStyle::Page => (delta.x, delta.y),
+                                    PageStyle::Scroll | PageStyle::Continuous => (delta.y, delta.x),
+                                };
+                                if along.abs() >= 46.0 && along.abs() > 1.3 * across.abs() {
+                                    let forward = along < 0.0;
+                                    // Continuous drags already move the page. Only a new
+                                    // swipe at the boundary may enter another chapter.
+                                    let at_edge = if forward {
+                                        self.began_at_last
+                                    } else {
+                                        self.began_at_first
+                                    };
+                                    if self.style != PageStyle::Continuous || at_edge {
+                                        page = Some(Navigation::Page(if forward { 1 } else { -1 }));
+                                    }
+                                } else if !self.suppress_tap
+                                    && self.last_y.is_none()
+                                    && delta.length() < 10.0
+                                    && canvas.contains(*pos)
+                                {
                                     self.tap = Some(*pos);
                                     page = Some(tap_navigation(
                                         canvas,
@@ -1784,7 +2283,13 @@ mod tests {
     #[test]
     fn viewport_resize_waits_for_a_stable_size() {
         let mut reader = reader();
-        reader.screen = Some(PageGeometry::new(egui::vec2(700.0, 500.0), 19.0, 1.0));
+        reader.screen = Some(PageGeometry::new(
+            egui::vec2(700.0, 500.0),
+            19.0,
+            1.0,
+            crate::reading_preferences::LineSpacing::Normal,
+            crate::reading_preferences::PageWidth::Medium,
+        ));
         reader.viewport_size = Some(egui::vec2(800.0, 600.0));
         let original = reader.screen;
         assert!(reader.observe_viewport(egui::vec2(1000.0, 700.0), 1.0));
@@ -1917,6 +2422,248 @@ mod tests {
         assert_eq!(reader.preferences(), (DEFAULT_FONT_SIZE, None));
         reader.apply_preferences(11.0, Some("paper"));
         assert_eq!(reader.preferences(), (12.0, Some("paper")));
+    }
+
+    #[test]
+    fn layout_choices_repaginate_once_and_stay_shared() {
+        use crate::reading_preferences::{LineSpacing, PageWidth};
+        let mut reader = reader();
+        reader.layout_dirty = false;
+        assert_eq!(reader.layout(), (LineSpacing::Normal, PageWidth::Medium));
+        assert!(!reader.apply_layout(LineSpacing::Normal, PageWidth::Medium));
+        assert!(!reader.layout_dirty);
+        assert!(reader.apply_layout(LineSpacing::Loose, PageWidth::Wide));
+        assert!(reader.layout_dirty);
+        assert_eq!(reader.layout(), (LineSpacing::Loose, PageWidth::Wide));
+        assert!(!reader.apply_layout(LineSpacing::Loose, PageWidth::Wide));
+    }
+
+    #[test]
+    fn line_spacing_and_page_width_change_the_page_box() {
+        use crate::reading_preferences::{LineSpacing, PageWidth};
+        let available = egui::vec2(1400.0, 900.0);
+        let normal =
+            PageGeometry::new(available, 19.0, 1.0, LineSpacing::Normal, PageWidth::Medium);
+        let loose = PageGeometry::new(available, 19.0, 1.0, LineSpacing::Loose, PageWidth::Medium);
+        let narrow =
+            PageGeometry::new(available, 19.0, 1.0, LineSpacing::Normal, PageWidth::Narrow);
+        assert!(loose.page.line_height > normal.page.line_height);
+        assert!(narrow.page.width < normal.page.width);
+    }
+
+    #[test]
+    fn max_font_is_valid_on_high_density_screens() {
+        let geometry = PageGeometry::new(
+            egui::vec2(330.0, 700.0),
+            48.0,
+            3.0,
+            crate::reading_preferences::LineSpacing::Loose,
+            PageWidth::Medium,
+        );
+        assert!(geometry.page.font_size <= 128.0);
+        assert!(geometry.page.line_height <= 256.0);
+        assert!((geometry.page.font_size / geometry.scale - 48.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn scrolling_saves_the_first_visible_line_even_after_texture_swap() {
+        let mut paginator = vm_text::Paginator::from_static_font_data(crate::workers::cjk_font());
+        let paragraphs = vec!["风起时，书页微微翻动。"; 40];
+        let layout = paginator
+            .paginate(
+                1,
+                &paragraphs,
+                PageBox {
+                    width: 400.0,
+                    height: 200.0,
+                    font_size: 16.0,
+                    line_height: 20.0,
+                },
+            )
+            .unwrap();
+        let mut reader = reader();
+        reader.layout = Some(Arc::new(layout));
+        reader.render_scale = 2.0;
+        reader.page = 1;
+        reader.scroll.offset = -33.0;
+        reader.remember_scroll_position(126.0);
+        let loc = reader.unsaved().unwrap().1;
+        assert_eq!((loc.chapter, loc.para, loc.off), (1, 9, 0));
+        let layout = reader.layout.as_ref().unwrap();
+        assert_eq!(layout.line_top(0, loc), Some(180.0));
+        assert_eq!(layout.first_visible_line(0, 180.0), Some(loc));
+        reader.progress_sent(loc);
+        reader.remember_scroll_position(126.0);
+        assert!(reader.unsaved().is_none());
+        reader.scroll.offset = 35.0;
+        reader.remember_scroll_position(126.0);
+        assert_eq!(reader.unsaved().unwrap().1.para, 13);
+    }
+
+    #[test]
+    fn continuous_swipes_coast_only_on_a_fast_release() {
+        use egui::TouchPhase::{Cancel, End, Move, Start};
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 640.0));
+        let mut gesture = TouchGesture {
+            style: PageStyle::Continuous,
+            ..Default::default()
+        };
+        let mut sample = |time, phase, y| {
+            let event = egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos: egui::pos2(160.0, y),
+                force: None,
+            };
+            gesture.update(&[event], area, true);
+            gesture.release_velocity(time)
+        };
+        assert_eq!(sample(0.0, Start, 400.0), 0.0);
+        assert_eq!(sample(0.04, Move, 340.0), 0.0);
+        assert!((sample(0.08, End, 280.0) - 1500.0).abs() < 0.1);
+        sample(1.0, Start, 200.0);
+        sample(1.06, Move, 300.0);
+        assert_eq!(sample(1.25, End, 300.0), 0.0);
+        sample(2.0, Start, 200.0);
+        sample(2.06, Move, 300.0);
+        assert_eq!(sample(2.08, Cancel, 350.0), 0.0);
+        sample(3.0, Start, 200.0);
+        assert_eq!(sample(3.04, End, 400.0), -2000.0);
+    }
+
+    #[test]
+    fn fling_is_frame_rate_independent_and_stops() {
+        let travel = |fps| {
+            let mut scroll = ScrollPages {
+                velocity: 1250.0,
+                ..Default::default()
+            };
+            let total: f32 = (0..fps).map(|_| scroll.coast(1.0 / fps as f32)).sum();
+            assert_eq!(scroll.velocity, 0.0);
+            total
+        };
+        assert!((travel(30) - travel(120)).abs() < 1.0);
+    }
+
+    #[test]
+    fn phone_page_widths_remain_distinct_at_different_densities() {
+        for width in [320.0, 360.0, 390.0, 412.0, 640.0] {
+            for density in [1.0, 2.25, 3.0] {
+                let widths = PageWidth::ALL.map(|(choice, _)| {
+                    let available = egui::vec2(width - 2.0 * mobile_margin(width, choice), 720.0);
+                    PageGeometry::new(available, 19.0, density, Default::default(), choice)
+                        .page
+                        .width
+                });
+                assert!(widths[0] < widths[1] && widths[1] < widths[2], "{widths:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_swipes_turn_once_and_continuous_drags_consume_only_new_motion() {
+        use egui::TouchPhase::{End, Move, Start};
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 640.0));
+        let touch = |phase, y| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(2),
+            phase,
+            pos: egui::pos2(120.0, y),
+            force: None,
+        };
+        let mut gesture = TouchGesture {
+            style: PageStyle::Scroll,
+            ..Default::default()
+        };
+        let swipe = [touch(Start, 400.0), touch(End, 200.0)];
+        assert_eq!(
+            gesture.update(&swipe, area, true).0,
+            Some(Navigation::Page(1))
+        );
+        assert_eq!(gesture.scroll_delta, 0.0);
+        assert_eq!(gesture.update(&swipe, area, false).0, None);
+        gesture.style = PageStyle::Continuous;
+        assert_eq!(gesture.update(&swipe, area, true).0, None);
+        gesture.began_at_last = true;
+        assert_eq!(
+            gesture.update(&swipe, area, true).0,
+            Some(Navigation::Page(1))
+        );
+        let back = [touch(Start, 200.0), touch(End, 400.0)];
+        assert_eq!(gesture.update(&back, area, true).0, None);
+        gesture.began_at_first = true;
+        assert_eq!(
+            gesture.update(&back, area, true).0,
+            Some(Navigation::Page(-1))
+        );
+        gesture.update(&[touch(Start, 400.0), touch(Move, 380.0)], area, true);
+        assert_eq!(gesture.scroll_delta, 20.0);
+        gesture.update(&[touch(Move, 330.0)], area, true);
+        assert_eq!(gesture.scroll_delta, 50.0);
+        gesture.update(&[touch(End, 250.0)], area, false);
+        assert_eq!(gesture.scroll_delta, 0.0);
+    }
+
+    #[test]
+    fn tapping_after_a_partial_scroll_keeps_the_next_unread_line_visible() {
+        let mut reader = reader();
+        reader.set_page_style(PageStyle::Continuous);
+        let ctx = egui::Context::default();
+        let texture = |name| {
+            ctx.load_texture(
+                name,
+                ColorImage::filled([2, 2], Color32::WHITE),
+                TextureOptions::LINEAR,
+            )
+        };
+        reader.texture = Some((texture("one"), Theme::White));
+        reader.scroll.neighbours = vec![(0, texture("zero")), (2, texture("two"))];
+        reader.scroll.offset = -150.0;
+        assert!(reader.scroll_one_screen(1, 600.0, 13.0));
+        assert_eq!(reader.page, 2);
+        let next_top = 600.0 + reader.scroll.offset;
+        let travel = next_top + 150.0;
+        assert!(travel > 500.0 && travel < 574.0);
+        assert!(reader.scroll_one_screen(-1, 600.0, 13.0));
+        assert_eq!(reader.page, 1);
+        // When moving back we can stop at the page start, but never skip text.
+        let back = next_top - reader.scroll.offset;
+        assert!(back > 0.0 && back < 574.0);
+        // At the end of a chapter, first reveal the rest of its final page.
+        reader.scroll.offset = -150.0;
+        assert!(reader.scroll_one_screen(1, 600.0, 13.0));
+        assert!(reader.scroll_one_screen(1, 600.0, 13.0));
+        assert_eq!((reader.page, reader.scroll.offset), (2, 0.0));
+        assert!(!reader.scroll_one_screen(1, 600.0, 13.0));
+    }
+
+    #[test]
+    fn continuous_scroll_keeps_the_text_stable_across_page_changes() {
+        let mut reader = reader();
+        reader.set_page_style(PageStyle::Continuous);
+        let ctx = egui::Context::default();
+        let texture = |name| {
+            ctx.load_texture(
+                name,
+                ColorImage::filled([2, 2], Color32::WHITE),
+                TextureOptions::LINEAR,
+            )
+        };
+        reader.texture = Some((texture("one"), Theme::White));
+        reader.scroll.neighbours = vec![(0, texture("zero")), (2, texture("two"))];
+        reader.scroll_by(130.0, 600.0);
+        assert_eq!((reader.page, reader.scroll.offset), (1, 130.0));
+        reader.scroll_by(210.0, 600.0);
+        assert_eq!((reader.page, reader.scroll.offset), (2, -260.0));
+        assert_eq!(reader.scroll.neighbours.len(), 1);
+        reader.scroll_by(300.0, 600.0);
+        assert_eq!((reader.page, reader.scroll.offset), (2, 0.0));
+        reader.scroll_by(-320.0, 600.0);
+        assert_eq!((reader.page, reader.scroll.offset), (1, 280.0));
+        reader.set_page_style(PageStyle::Page);
+        assert!(reader.scroll.neighbours.is_empty());
+        assert_eq!(reader.scroll.offset, 0.0);
     }
 
     #[test]

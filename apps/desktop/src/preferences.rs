@@ -6,6 +6,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::reading_preferences::{LineSpacing, PageStyle, PageWidth};
+
 fn default_true() -> bool {
     true
 }
@@ -14,6 +16,7 @@ fn default_true() -> bool {
 #[serde(default)]
 pub struct Preferences {
     pub night: bool,
+    /// The reader sidebar starts collapsed so the page keeps the whole window.
     pub contents: bool,
     pub compact: bool,
     #[serde(default = "default_true")]
@@ -21,18 +24,24 @@ pub struct Preferences {
     pub font_size: f32,
     pub paper: Option<String>,
     pub app_theme: Option<String>,
+    pub line_spacing: LineSpacing,
+    pub page_width: PageWidth,
+    pub page_style: PageStyle,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             night: false,
-            contents: true,
+            contents: false,
             compact: false,
             nav_expanded: true,
             font_size: 19.0,
             paper: None,
             app_theme: None,
+            line_spacing: LineSpacing::default(),
+            page_width: PageWidth::default(),
+            page_style: PageStyle::default(),
         }
     }
 }
@@ -121,6 +130,30 @@ mod tests {
         )
         .unwrap();
         assert!(prefs.nav_expanded);
+        // Files written before the reader layout choices keep the medium page.
+        assert_eq!(prefs.line_spacing, LineSpacing::Normal);
+        assert_eq!(prefs.page_width, PageWidth::Medium);
+        assert_eq!(prefs.page_style, PageStyle::Page);
+    }
+
+    #[test]
+    fn reader_layout_choices_round_trip() {
+        let prefs = Preferences {
+            line_spacing: LineSpacing::Loose,
+            page_width: PageWidth::Narrow,
+            page_style: PageStyle::Continuous,
+            ..Preferences::default()
+        };
+        let json = serde_json::to_string(&prefs).unwrap();
+        let restored: Preferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.line_spacing, LineSpacing::Loose);
+        assert_eq!(restored.page_width, PageWidth::Narrow);
+        assert_eq!(restored.page_style, PageStyle::Continuous);
+    }
+
+    #[test]
+    fn a_fresh_install_starts_with_the_reader_sidebar_collapsed() {
+        assert!(!Preferences::default().contents);
     }
 
     #[test]

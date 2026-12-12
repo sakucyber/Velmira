@@ -8,6 +8,7 @@ mod comic;
 mod covers;
 mod drama;
 mod generate;
+mod icons;
 mod illustrations;
 mod model_settings;
 mod opening;
@@ -225,6 +226,8 @@ struct App {
     global_theme: theme::AppTheme,
     nav_expanded: bool,
     reader_sidebar_open: bool,
+    reader_settings_open: bool,
+    reader_settings_anchor: egui::Rect,
     compact_shelf: bool,
     saved_preferences: preferences::SavedPreferences,
     view: View,
@@ -532,6 +535,8 @@ impl App {
         let mut reader = Reader::new(layout);
         reader.set_follow_theme(global_theme.name());
         reader.apply_preferences(prefs.font_size, prefs.paper.as_deref());
+        reader.apply_layout(prefs.line_spacing, prefs.page_width);
+        reader.set_page_style(prefs.page_style);
         let (font_size, paper) = reader.preferences();
         let settings = settings::SettingsState::new(
             font_size,
@@ -539,6 +544,8 @@ impl App {
             prefs.nav_expanded,
             prefs.compact,
             prefs.contents,
+            prefs.line_spacing,
+            prefs.page_width,
         );
         let model_pool = Arc::new(model_settings::SharedPool::default());
         Ok(Self {
@@ -551,6 +558,8 @@ impl App {
             global_theme,
             nav_expanded: prefs.nav_expanded,
             reader_sidebar_open: prefs.contents,
+            reader_settings_open: false,
+            reader_settings_anchor: egui::Rect::ZERO,
             compact_shelf: prefs.compact,
             saved_preferences,
             view: View::Shelf,
@@ -2119,6 +2128,7 @@ impl App {
         self.automatic_manga.visible = false;
         self.illustrations.close();
         self.companion.picker = false;
+        self.reader_settings_open = false;
     }
 
     fn open_reader_manga(&mut self) {
@@ -2232,15 +2242,28 @@ impl App {
 
     fn show_preferences(&mut self, ui: &mut egui::Ui) {
         let mut global_theme = Some(self.global_theme.name().to_owned());
+        let mut page_style = self.reader.page_style();
         let action = reading_preferences::show(
             ui,
             self.night,
             self.localized,
             &mut self.settings.font_size,
             &mut global_theme,
-            &mut self.settings.page_style,
+            &mut page_style,
             &mut self.settings.fit_width,
+            &mut self.settings.line_spacing,
+            &mut self.settings.page_width,
         );
+        self.apply_reading_action(ui.ctx(), action);
+    }
+
+    /// Both settings surfaces funnel through here, so the Settings page card and
+    /// the reader popover can never drift apart.
+    fn apply_reading_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: Option<reading_preferences::Action>,
+    ) {
         match action {
             Some(reading_preferences::Action::Font(font)) => {
                 let (_, paper) = self.reader.preferences();
@@ -2248,14 +2271,94 @@ impl App {
             }
             Some(reading_preferences::Action::Paper(paper)) => {
                 let theme = theme::AppTheme::from_name(&paper).unwrap_or(theme::AppTheme::Paper);
-                self.set_global_theme(ui.ctx(), theme);
+                self.set_global_theme(ctx, theme);
             }
-            Some(reading_preferences::Action::PageStyle(style)) => self.settings.page_style = style,
+            Some(reading_preferences::Action::PageStyle(style)) => {
+                self.reader.set_page_style(style)
+            }
             Some(reading_preferences::Action::FitWidth(fit)) => {
                 self.settings.fit_width = fit;
                 self.comic.set_fit_width(fit);
             }
+            Some(reading_preferences::Action::LineSpacing(spacing)) => {
+                let width = self.settings.page_width;
+                self.reader.apply_layout(spacing, width);
+            }
+            Some(reading_preferences::Action::PageWidth(width)) => {
+                let spacing = self.settings.line_spacing;
+                self.reader.apply_layout(spacing, width);
+            }
             None => {}
+        }
+    }
+
+    /// The reader's floating settings panel, anchored under the toolbar icon.
+    fn show_reader_settings(&mut self, ctx: &egui::Context) {
+        let p = theme::palette(self.night);
+        let tokens = theme::Tokens::desktop();
+        let anchor = self.reader_settings_anchor;
+        let width = 332.0;
+        let screen = ctx.screen_rect();
+        let mut origin = egui::pos2(anchor.right() - width, anchor.bottom() + 10.0);
+        origin.x = origin.x.clamp(
+            screen.left() + 8.0,
+            (screen.right() - width - 8.0).max(screen.left() + 8.0),
+        );
+        origin.y = origin.y.clamp(screen.top() + 8.0, screen.bottom() - 8.0);
+        let mut close = false;
+        let mut action = None;
+        let area = egui::Area::new(egui::Id::new("reader-settings-popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(origin)
+            .interactable(true);
+        let response = area.show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0_f32, p.line))
+                .corner_radius(tokens.radius_lg)
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 10],
+                    blur: 28,
+                    spread: 0,
+                    color: Color32::from_black_alpha(tokens.shadow_alpha),
+                })
+                .inner_margin(egui::Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    let mut font = self.settings.font_size;
+                    let mut paper = Some(self.global_theme.name().to_owned());
+                    action = reading_preferences::popover(
+                        ui,
+                        self.night,
+                        self.localized,
+                        &mut font,
+                        &mut paper,
+                        &mut self.settings.line_spacing,
+                        &mut self.settings.page_width,
+                    );
+                    self.settings.font_size = font;
+                });
+        });
+        if ctx.input(|input| input.pointer.any_pressed()) {
+            let inside = response.response.rect.contains(
+                ctx.input(|input| input.pointer.interact_pos())
+                    .unwrap_or(egui::pos2(f32::MIN, f32::MIN)),
+            );
+            if !inside
+                && !anchor.contains(
+                    ctx.input(|input| input.pointer.interact_pos())
+                        .unwrap_or(egui::pos2(f32::MIN, f32::MIN)),
+                )
+            {
+                close = true;
+            }
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            close = true;
+        }
+        self.apply_reading_action(ctx, action);
+        if close {
+            self.reader_settings_open = false;
+            ctx.request_repaint();
         }
     }
 
@@ -2501,7 +2604,6 @@ impl App {
         let mut generate_comic = false;
         let mut open_drama = false;
         let mut open_reading_ai = false;
-        let mut open_preferences = false;
         let mut open_auto = false;
         let mut open_companion = false;
         let mut open_analysis = false;
@@ -2561,131 +2663,267 @@ impl App {
                         });
                     }
                 });
-                return;
-            }
-            ui.horizontal_wrapped(|ui| {
-                let (logo, _) =
-                    ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                ui.painter().rect_filled(logo, 8.0, p.surface2);
-                ui.painter().text(
-                    logo.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "V",
-                    egui::FontId::proportional(16.0),
-                    p.ink,
-                );
-                ui.add_space(2.0);
-                ui.label(RichText::new("Velmira").size(20.0).strong().color(p.ink));
-                ui.add_space(6.0);
-                if view != View::Shelf && ui.button(self.tr("返回书架", "Library")).clicked() {
-                    back = true;
-                }
-                ui.separator();
-                let enabled = self.storage_ready && !self.importing;
-                let label = if self.importing {
-                    self.tr("正在导入…", "Importing…")
-                } else {
-                    self.tr("导入书籍", "Import book")
-                };
-                let button = if enabled {
-                    egui::Button::new(RichText::new(label).strong().color(p.on_accent))
-                        .fill(p.accent)
-                        .stroke(egui::Stroke::NONE)
-                } else {
-                    egui::Button::new(label)
-                };
-                if ui.add_enabled(enabled, button).clicked() {
-                    self.start_import(ImportRequest::Pick);
-                }
-                if !wide_nav && view == View::Shelf && ui.button("小说转漫剧").clicked() {
-                    open_drama = true;
-                }
-                if !wide_nav {
-                    ui.menu_button(self.tr("设置", "Settings"), |ui| {
-                        if ui.button("模型与连接").clicked() {
-                            open_models = true;
-                            ui.close();
-                        }
-                        if ui.button(self.tr("阅读设置", "Reading settings")).clicked() {
-                            self.close_overlays();
-                            self.close_pages();
-                            self.preferences_open = true;
-                        }
-                        if ui.button(self.tr("离线与同步", "Offline & sync")).clicked() {
-                            self.close_overlays();
-                            self.close_pages();
-                            self.settings.refresh_devices(&self.data_dir);
-                            self.settings_open = true;
-                        }
-                        if ui.button(self.tr("插件", "Plugins")).clicked() {
-                            self.close_overlays();
-                            self.close_pages();
-                            self.plugins_open = true;
-                        }
-                        if ui.button(self.tr("关于", "About")).clicked() {
-                            self.close_overlays();
-                            self.close_pages();
-                            self.about_open = true;
-                        }
-                    });
-                }
-                if view == View::Novel && ui.button(self.tr("阅读 AI", "Reading AI")).clicked() {
-                    open_reading_ai = true;
-                }
-                if view == View::Novel {
-                    generate_comic = ui
-                        .add_enabled(self.reader.ready(), egui::Button::new("漫画项目"))
-                        .clicked();
-                    ui.menu_button(self.tr("更多", "More"), |ui| {
-                        if ui.button("自动漫画项目").clicked() {
-                            open_auto = true;
-                        }
-                        if ui.button("小说转漫剧").clicked() {
-                            open_drama = true;
-                            ui.close();
-                        }
-                        if ui
-                            .button(self.tr("并排阅读", "Read side by side"))
-                            .clicked()
-                        {
-                            open_companion = true;
-                        }
-                        if ui.button(self.tr("章节分析", "Analyze chapter")).clicked() {
-                            open_analysis = true;
-                        }
-                        if self.reader.is_epub() && ui.button("插图").clicked() {
-                            show_illustrations = true;
-                        }
-                        if contents_available {
-                            let label = if self.reader_sidebar_open {
-                                self.tr("收起目录", "Hide contents")
-                            } else {
-                                self.tr("展开目录", "Show contents")
-                            };
-                            if ui.button(label).clicked() {
-                                toggle_sidebar = true;
-                            }
-                        }
-                        if ui.button(self.tr("阅读设置", "Reading settings")).clicked() {
-                            open_preferences = true;
-                        }
-                    });
-                }
-                if self.overlay_open() && ui.button(self.tr("收起全部", "Close all")).clicked()
-                {
-                    close_all = true;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if self.night {
-                        self.tr("日间模式", "Day mode")
-                    } else {
-                        self.tr("夜间模式", "Night mode")
-                    };
-                    if ui.button(label).clicked() {
-                        toggle_theme = true;
+            } else if view == View::Novel {
+                // Immersive reader bar: title and position on the left, the four
+                // reading controls on the right. Everything else moves into the
+                // overflow menu so the page keeps the whole window.
+                let mut bookmark = false;
+                let mut open_search = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if icons::button(
+                        ui,
+                        icons::Icon::ChevronLeft,
+                        p.muted,
+                        18.0,
+                        self.tr("返回书架", "Library"),
+                    )
+                    .clicked()
+                    {
+                        back = true;
                     }
+                    ui.add_space(4.0);
+                    let title = self.reader.book_title().to_owned();
+                    ui.add(
+                        egui::Label::new(RichText::new(title).size(16.0).strong().color(p.ink))
+                            .truncate(),
+                    );
+                    let chapter = self.reader.chapter_title().to_owned();
+                    let (page, pages) = self.reader.page_position();
+                    let caption = if self.localized {
+                        format!(
+                            "第 {} 章 · {}  {} / {}",
+                            self.reader.chapter_index() + 1,
+                            chapter,
+                            page,
+                            pages.max(1)
+                        )
+                    } else {
+                        format!(
+                            "Chapter {} · {}  {} / {}",
+                            self.reader.chapter_index() + 1,
+                            chapter,
+                            page,
+                            pages.max(1)
+                        )
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(caption).size(13.0).color(p.muted))
+                            .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let settings_button = icons::button(
+                            ui,
+                            icons::Icon::Sliders,
+                            if self.reader_settings_open {
+                                p.accent
+                            } else {
+                                p.muted
+                            },
+                            18.0,
+                            self.tr("阅读设置", "Reading settings"),
+                        );
+                        self.reader_settings_anchor = settings_button.rect;
+                        if settings_button.clicked() {
+                            self.reader_settings_open = !self.reader_settings_open;
+                        }
+                        if icons::button(
+                            ui,
+                            icons::Icon::Bookmark,
+                            p.muted,
+                            18.0,
+                            self.tr("标记当前位置", "Bookmark this position"),
+                        )
+                        .clicked()
+                        {
+                            bookmark = true;
+                        }
+                        if icons::button(
+                            ui,
+                            icons::Icon::Search,
+                            p.muted,
+                            18.0,
+                            self.tr("搜索本书", "Search this book"),
+                        )
+                        .clicked()
+                        {
+                            open_search = true;
+                        }
+                        let contents_tip = if self.reader_sidebar_open {
+                            self.tr("收起目录", "Hide contents")
+                        } else {
+                            self.tr("展开目录", "Show contents")
+                        };
+                        if icons::button(
+                            ui,
+                            icons::Icon::Contents,
+                            if self.reader_sidebar_open {
+                                p.accent
+                            } else {
+                                p.muted
+                            },
+                            18.0,
+                            contents_tip,
+                        )
+                        .clicked()
+                            && contents_available
+                        {
+                            toggle_sidebar = true;
+                        }
+                        ui.menu_button(self.tr("更多", "More"), |ui| {
+                            if ui.button(self.tr("导入书籍", "Import book")).clicked() {
+                                self.start_import(ImportRequest::Pick);
+                                ui.close();
+                            }
+                            if ui.button(self.tr("阅读 AI", "Reading AI")).clicked() {
+                                open_reading_ai = true;
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(self.reader.ready(), egui::Button::new("漫画项目"))
+                                .clicked()
+                            {
+                                generate_comic = true;
+                                ui.close();
+                            }
+                            if ui.button("自动漫画项目").clicked() {
+                                open_auto = true;
+                                ui.close();
+                            }
+                            if ui.button("小说转漫剧").clicked() {
+                                open_drama = true;
+                                ui.close();
+                            }
+                            if ui
+                                .button(self.tr("并排阅读", "Read side by side"))
+                                .clicked()
+                            {
+                                open_companion = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("章节分析", "Analyze chapter")).clicked() {
+                                open_analysis = true;
+                                ui.close();
+                            }
+                            if self.reader.is_epub() && ui.button("插图").clicked() {
+                                show_illustrations = true;
+                                ui.close();
+                            }
+                            let theme_label = if self.night {
+                                self.tr("日间模式", "Day mode")
+                            } else {
+                                self.tr("夜间模式", "Night mode")
+                            };
+                            if ui.button(theme_label).clicked() {
+                                toggle_theme = true;
+                                ui.close();
+                            }
+                        });
+                        if self.overlay_open()
+                            && ui.button(self.tr("收起全部", "Close all")).clicked()
+                        {
+                            close_all = true;
+                        }
+                    });
                 });
-            });
+                if bookmark {
+                    if let (Some(book_id), Some(loc)) = (self.reader.book_id(), self.reader.loc()) {
+                        self.send(Command::AddBookmark {
+                            book_id: book_id.to_owned(),
+                            loc,
+                            label: None,
+                        });
+                    }
+                }
+                if open_search {
+                    self.reader_sidebar_open = true;
+                    self.focus_search = true;
+                }
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let (logo, _) =
+                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                    ui.painter().rect_filled(logo, 8.0, p.surface2);
+                    ui.painter().text(
+                        logo.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "V",
+                        egui::FontId::proportional(16.0),
+                        p.ink,
+                    );
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Velmira").size(20.0).strong().color(p.ink));
+                    ui.add_space(6.0);
+                    if view != View::Shelf && ui.button(self.tr("返回书架", "Library")).clicked()
+                    {
+                        back = true;
+                    }
+                    ui.separator();
+                    let enabled = self.storage_ready && !self.importing;
+                    let label = if self.importing {
+                        self.tr("正在导入…", "Importing…")
+                    } else {
+                        self.tr("导入书籍", "Import book")
+                    };
+                    let button = if enabled {
+                        egui::Button::new(RichText::new(label).strong().color(p.on_accent))
+                            .fill(p.accent)
+                            .stroke(egui::Stroke::NONE)
+                    } else {
+                        egui::Button::new(label)
+                    };
+                    if ui.add_enabled(enabled, button).clicked() {
+                        self.start_import(ImportRequest::Pick);
+                    }
+                    if !wide_nav && view == View::Shelf && ui.button("小说转漫剧").clicked() {
+                        open_drama = true;
+                    }
+                    if !wide_nav {
+                        ui.menu_button(self.tr("设置", "Settings"), |ui| {
+                            if ui.button("模型与连接").clicked() {
+                                open_models = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("阅读设置", "Reading settings")).clicked() {
+                                self.close_overlays();
+                                self.close_pages();
+                                self.preferences_open = true;
+                            }
+                            if ui.button(self.tr("离线与同步", "Offline & sync")).clicked() {
+                                self.close_overlays();
+                                self.close_pages();
+                                self.settings.refresh_devices(&self.data_dir);
+                                self.settings_open = true;
+                            }
+                            if ui.button(self.tr("插件", "Plugins")).clicked() {
+                                self.close_overlays();
+                                self.close_pages();
+                                self.plugins_open = true;
+                            }
+                            if ui.button(self.tr("关于", "About")).clicked() {
+                                self.close_overlays();
+                                self.close_pages();
+                                self.about_open = true;
+                            }
+                        });
+                    }
+                    if self.overlay_open() && ui.button(self.tr("收起全部", "Close all")).clicked()
+                    {
+                        close_all = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if self.night {
+                            self.tr("日间模式", "Day mode")
+                        } else {
+                            self.tr("夜间模式", "Night mode")
+                        };
+                        if ui.button(label).clicked() {
+                            toggle_theme = true;
+                        }
+                    });
+                });
+            }
             if let Some((notice, error)) = &self.notice {
                 let color = if *error { p.danger } else { p.success };
                 ui.add_space(2.0);
@@ -2725,11 +2963,6 @@ impl App {
             {
                 self.reading_ai.prepare(source, self.localized);
             }
-        }
-        if open_preferences {
-            self.close_overlays();
-            self.close_pages();
-            self.preferences_open = true;
         }
         if open_auto {
             self.close_overlays();
@@ -2818,7 +3051,8 @@ impl App {
             let dialog_open = dialog_open
                 || self.reading_ai.is_open()
                 || self.companion.picker
-                || self.analysis.is_open();
+                || self.analysis.is_open()
+                || self.reader_settings_open;
             let novel_right = self.show_comic_pane(root, dialog_open);
             let mut novel_ui;
             let root = if let Some(right) = novel_right {
@@ -2876,6 +3110,19 @@ impl App {
                     self.reader
                         .show(ui, self.localized, resizing, dialog_open, reader_keys);
             });
+            let bar = self.reader.take_bar_requests();
+            if bar.contents && contents_available {
+                self.reader_sidebar_open = !self.reader_sidebar_open;
+            }
+            if bar.bookmark {
+                if let (Some(book_id), Some(loc)) = (self.reader.book_id(), self.reader.loc()) {
+                    self.send(Command::AddBookmark {
+                        book_id: book_id.to_owned(),
+                        loc,
+                        label: None,
+                    });
+                }
+            }
             if let Some(paper) = self.reader.take_theme_change() {
                 match paper {
                     Some(paper) => self.set_reading_theme(&ctx, paper.to_owned()),
@@ -2989,6 +3236,9 @@ impl App {
         }
         self.settings.font_size = font_size;
         self.settings.paper = paper.map(str::to_owned);
+        let (line_spacing, page_width) = self.reader.layout();
+        self.settings.line_spacing = line_spacing;
+        self.settings.page_width = page_width;
         self.saved_preferences.update(
             ctx,
             preferences::Preferences {
@@ -2999,6 +3249,9 @@ impl App {
                 font_size,
                 paper: paper.map(str::to_owned),
                 app_theme: Some(self.global_theme.name().to_owned()),
+                line_spacing,
+                page_width,
+                page_style: self.reader.page_style(),
             },
             closing,
         );
@@ -3159,6 +3412,11 @@ impl App {
             }
         }
         self.updates.show(ctx);
+        if view == View::Novel && self.reader_settings_open && !preparing && !returning {
+            self.show_reader_settings(ctx);
+        } else if self.reader_settings_open {
+            self.reader_settings_open = false;
+        }
         self.annotation_editor(ctx);
         self.comic_picker(ctx);
         if self.ui_preview {

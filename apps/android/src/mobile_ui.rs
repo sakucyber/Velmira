@@ -49,7 +49,7 @@ impl Detent {
         let available = (safe.height() - 12.0).max(0.0);
         match self {
             Self::Peek => (safe.height() * 0.38).min(300.0).min(available),
-            Self::Half => (safe.height() * 0.62).min(520.0).min(available),
+            Self::Half => (safe.height() * 0.62).clamp(462.0, 520.0).min(available),
             Self::Full => available,
         }
     }
@@ -156,7 +156,8 @@ pub fn sheet(
             handle_rect.center() - egui::vec2(0.0, 3.0),
             egui::vec2(34.0, 4.0),
         );
-        ui.painter().rect_filled(grab, 2.0, visuals.faint_bg_color);
+        ui.painter()
+            .rect_filled(grab, 2.0, visuals.weak_text_color());
 
         let inset = Rect::from_min_size(
             bounds.min + egui::vec2(16.0, handle_height + 4.0),
@@ -173,19 +174,37 @@ pub fn sheet(
 
         let mut next = detent;
         let mut dragged_close = false;
-        let drag_released = handle.drag_delta() != egui::Vec2::ZERO
-            && !ui.input(|input| input.pointer.primary_down());
-        if interactive && drag_released {
-            let delta = handle.drag_delta().y;
-            if delta > 48.0 && detent == Detent::Peek {
-                dragged_close = true;
-            } else if delta < -36.0 {
-                next = detent.raised();
-            } else if delta > 36.0 {
-                next = detent.lowered();
+        // Response::drag_delta is frame-local and already zero on release.
+        // Track the full gesture, including the part before crossing drag slop.
+        let drag_id = handle.id.with("distance");
+        if handle.dragged() {
+            let distance = ui.input(|i| {
+                i.pointer
+                    .interact_pos()
+                    .zip(i.pointer.press_origin())
+                    .map_or(0.0, |(pos, origin)| pos.y - origin.y)
+            });
+            ui.data_mut(|data| data.insert_temp(drag_id, distance));
+        }
+        if handle.drag_stopped() {
+            let delta = ui
+                .data_mut(|data| data.remove_temp::<f32>(drag_id))
+                .unwrap_or_default();
+            if interactive {
+                if delta > 48.0 && detent == Detent::Peek {
+                    dragged_close = true;
+                } else if delta < -36.0 {
+                    next = detent.raised();
+                } else if delta > 36.0 {
+                    next = detent.lowered();
+                }
             }
-        } else if interactive && handle.double_clicked() {
-            next = detent.raised();
+        } else if interactive && handle.clicked() {
+            next = if detent == Detent::Full {
+                Detent::Half
+            } else {
+                detent.raised()
+            };
         }
         let escape =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -196,6 +215,75 @@ pub fn sheet(
         }
     })
     .inner
+}
+
+#[cfg(target_os = "android")]
+pub fn choice_row<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    palette: crate::theme::Palette,
+    tokens: crate::theme::Tokens,
+    label: &str,
+    choices: &[(T, &str)],
+    selected: &mut T,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [44.0, tokens.touch_min],
+            egui::Label::new(RichText::new(label).size(15.0).color(palette.ink)),
+        );
+        crate::ui::segmented(ui, palette, tokens, choices, selected)
+    })
+    .inner
+}
+
+pub fn resume_card(
+    ui: &mut Ui,
+    palette: crate::theme::Palette,
+    title: &str,
+    detail: &str,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 82.0), Sense::click());
+    let painter = ui.painter_at(rect);
+    let fill = if response.is_pointer_button_down_on() {
+        crate::theme::mix(palette.accent_weak, palette.accent, 0.12)
+    } else {
+        palette.accent_weak
+    };
+    painter.rect_filled(rect, 16, fill);
+    let action = Rect::from_center_size(
+        rect.right_center() - egui::vec2(60.0, 0.0),
+        egui::vec2(96.0, 44.0),
+    );
+    painter.rect_filled(action, 22, palette.accent);
+    painter.text(
+        action.center(),
+        egui::Align2::CENTER_CENTER,
+        "继续阅读",
+        egui::FontId::proportional(15.0),
+        palette.on_accent,
+    );
+    let mut content = rect.shrink2(egui::vec2(16.0, 12.0));
+    content.max.x = (action.left() - 10.0).max(content.left());
+    let mut body = ui.new_child(
+        UiBuilder::new()
+            .max_rect(content)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    body.set_clip_rect(content.intersect(ui.clip_rect()));
+    body.spacing_mut().item_spacing.y = 5.0;
+    body.add_space(4.0);
+    body.add(
+        egui::Label::new(RichText::new(title).size(17.0).strong().color(palette.ink))
+            .truncate()
+            .selectable(false),
+    );
+    body.add(
+        egui::Label::new(RichText::new(detail).size(13.0).color(palette.accent))
+            .truncate()
+            .selectable(false),
+    );
+    response
 }
 
 pub fn list_row(
@@ -220,6 +308,118 @@ pub fn list_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_card_fits_on_a_narrow_shelf_with_a_long_title() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let width = ui.available_width();
+                    let card = resume_card(
+                        ui,
+                        crate::theme::palette(false),
+                        &"Novel".repeat(90),
+                        "Chapter 3",
+                    );
+                    assert_eq!(card.rect.width(), width);
+                    assert!(card.rect.height() >= 44.0);
+                    assert!(ui.min_rect().width() <= width);
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn tapping_the_book_title_activates_the_whole_resume_card() {
+        let ctx = egui::Context::default();
+        let mut card = Rect::NOTHING;
+        let mut clicked = false;
+        let mut draw = |events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.style_mut().interaction.selectable_labels = true;
+                        let result = resume_card(
+                            ui,
+                            crate::theme::palette(false),
+                            "Book title",
+                            "Chapter 3",
+                        );
+                        card = result.rect;
+                        clicked |= result.clicked();
+                    });
+                },
+            );
+            card
+        };
+        let pos = draw(Vec::new()).min + egui::vec2(24.0, 24.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(pos), button(true)]);
+        draw(vec![button(false)]);
+        assert!(clicked);
+    }
+
+    #[test]
+    fn sheet_drag_uses_total_travel_even_when_the_finger_pauses() {
+        let ctx = egui::Context::default();
+        let safe = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 780.0));
+        let top = sheet_rect(safe, 1.0, Detent::Half.height(safe)).top();
+        let start = egui::pos2(180.0, top + 20.0);
+        let end = start - egui::vec2(0.0, 95.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let draw = |events| {
+            let mut result = Detent::Half;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(safe),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    result = sheet(
+                        ctx,
+                        safe,
+                        1.0,
+                        true,
+                        egui::Visuals::light(),
+                        crate::theme::Tokens::android(1.0),
+                        Detent::Half,
+                        |_| false,
+                    )
+                    .detent;
+                },
+            );
+            result
+        };
+        draw(Vec::new());
+        draw(Vec::new());
+        draw(vec![egui::Event::PointerMoved(start), button(start, true)]);
+        draw(vec![egui::Event::PointerMoved(end)]);
+        draw(Vec::new());
+        assert_eq!(draw(vec![button(end, false)]), Detent::Full);
+    }
 
     #[test]
     fn selection_actions_fit_above_text_near_the_bottom_edge() {

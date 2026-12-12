@@ -6,6 +6,8 @@ mod chapter_analysis;
 mod comic;
 #[path = "../../desktop/src/covers.rs"]
 mod covers;
+#[path = "../../desktop/src/icons.rs"]
+mod icons;
 #[path = "../../desktop/src/model_settings.rs"]
 mod model_settings;
 #[path = "../../desktop/src/opening.rs"]
