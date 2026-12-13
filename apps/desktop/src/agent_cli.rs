@@ -509,6 +509,7 @@ fn manga_run(
                 Stage::Reading => "reading",
                 Stage::Storyboard => "storyboard",
                 Stage::Rendering => "rendering",
+                Stage::PageReady => "page_ready",
             };
             emit(&json!({
                 "type": "progress",

@@ -16,6 +16,8 @@ fn default_true() -> bool {
 #[serde(default)]
 pub struct Preferences {
     pub night: bool,
+    pub cli_enabled: bool,
+    pub guide_done: bool,
     /// The reader sidebar starts collapsed so the page keeps the whole window.
     pub contents: bool,
     pub compact: bool,
@@ -33,6 +35,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             night: false,
+            cli_enabled: false,
+            guide_done: false,
             contents: false,
             compact: false,
             nav_expanded: true,

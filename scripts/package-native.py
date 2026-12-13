@@ -250,7 +250,7 @@ def encode_debian(
         f"Package: {APP_NAME}\nVersion: {version}-1\nArchitecture: {arch}\n"
         "Maintainer: Velmira contributors <160121170+sakucyber@users.noreply.github.com>\n"
         "Section: text\nPriority: optional\n"
-        "Depends: libc6 (>= 2.35), libgcc-s1, libgl1, libegl1, libwayland-client0, "
+        "Depends: libc6 (>= 2.35), libgcc-s1, libasound2, libgl1, libegl1, libwayland-client0, "
         "libwayland-cursor0, libwayland-egl1, libxkbcommon0, libxkbcommon-x11-0, "
         "libx11-6, libxcursor1, libxi6, libxrandr2\n"
         "Recommends: xdg-desktop-portal, xdg-utils\n"
@@ -289,7 +289,7 @@ def encode_arch(
     output: Path, files: dict[str, tuple[bytes, int]], version: str, arch: str, epoch: int
 ) -> None:
     dependencies = (
-        "glibc>=2.35", "gcc-libs", "libglvnd", "wayland", "libxkbcommon", "libxkbcommon-x11", "libx11",
+        "glibc>=2.35", "gcc-libs", "alsa-lib", "libglvnd", "wayland", "libxkbcommon", "libxkbcommon-x11", "libx11",
         "libxcursor", "libxi", "libxrandr",
     )
     installed_size = sum(len(content) for content, _ in files.values())

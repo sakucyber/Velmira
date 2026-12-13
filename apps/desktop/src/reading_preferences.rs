@@ -452,7 +452,7 @@ pub fn show(
     action
 }
 
-/// The reader's floating settings panel: theme cards, a font stepper, and the
+/// The reader settings pane with theme cards, a font stepper, and the
 /// two layout choices. It shares every value with the Settings page, so the two
 /// surfaces never drift apart.
 #[cfg(not(target_os = "android"))]

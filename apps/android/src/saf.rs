@@ -5,6 +5,7 @@ use jni::objects::{JObject, JString};
 use jni::{jni_sig, jni_str, Env, JValue, JavaVM};
 
 pub enum ImportOutcome {
+    Confirm(String),
     File(PathBuf),
     Cancelled,
     Error(String),
@@ -44,9 +45,22 @@ pub fn take(app: &AndroidApp) -> Result<Option<ImportOutcome>, String> {
         Some(("ok", path)) if Path::new(path).is_absolute() => {
             Ok(Some(ImportOutcome::File(PathBuf::from(path))))
         }
+        Some(("confirm", message)) => Ok(Some(ImportOutcome::Confirm(message.to_owned()))),
         Some(("error", message)) => Ok(Some(ImportOutcome::Error(message.to_owned()))),
         _ => Err("Unexpected response from the Android document picker.".into()),
     }
+}
+
+pub fn decide_import(app: &AndroidApp, accept: bool) -> Result<(), String> {
+    with_activity(app, |env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("decideBookImport"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(accept)],
+        )?
+        .v()
+    })
 }
 
 pub fn remove_import(path: &Path) {
@@ -179,4 +193,48 @@ fn with_activity<T>(
         call(env, &activity)
     })
     .map_err(|err| format!("Android Activity call failed: {err}"))
+}
+
+pub fn start_speech(app: &AndroidApp) -> Result<i32, String> {
+    with_activity(app, |env, activity| {
+        env.call_method(activity, jni_str!("startSpeech"), jni_sig!("()I"), &[])?
+            .i()
+    })
+}
+
+pub fn write_speech(app: &AndroidApp, id: i32, bytes: &[u8]) -> Result<bool, String> {
+    with_activity(app, |env, activity| {
+        let buffer = env.byte_array_from_slice(bytes)?;
+        env.call_method(
+            activity,
+            jni_str!("writeSpeech"),
+            jni_sig!("(I[B)Z"),
+            &[JValue::Int(id), JValue::Object(buffer.as_ref())],
+        )?
+        .z()
+    })
+}
+
+pub fn speech_position(app: &AndroidApp, id: i32) -> Result<i32, String> {
+    with_activity(app, |env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("speechPosition"),
+            jni_sig!("(I)I"),
+            &[JValue::Int(id)],
+        )?
+        .i()
+    })
+}
+
+pub fn stop_speech(app: &AndroidApp, id: i32) -> Result<(), String> {
+    with_activity(app, |env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("stopSpeech"),
+            jni_sig!("(I)V"),
+            &[JValue::Int(id)],
+        )?
+        .v()
+    })
 }

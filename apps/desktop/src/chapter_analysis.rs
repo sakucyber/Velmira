@@ -98,23 +98,27 @@ impl Analysis {
     #[cfg(not(target_os = "android"))]
     pub fn show(
         &mut self,
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         pool: impl FnOnce() -> Result<Arc<ComicService>, String>,
     ) -> Option<(String, Loc)> {
-        self.poll();
         if !self.open {
             return None;
         }
-        let mut open = self.open;
-        let mut jump = None;
-        egui::Window::new("章节分析")
-            .open(&mut open)
-            .default_width(560.0)
-            .max_height(ctx.screen_rect().height() * 0.83)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| jump = self.content(ui, pool));
-            });
-        self.open = open && jump.is_none();
+        if crate::insights::pane_header(ui, "章节分析", "关闭") {
+            self.close();
+            return None;
+        }
+        let jump = egui::ScrollArea::vertical()
+            .id_salt("chapter-analysis")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                self.content(ui, pool)
+            })
+            .inner;
+        if jump.is_some() {
+            self.close();
+        }
         jump
     }
 
@@ -206,7 +210,7 @@ impl Analysis {
                             ui.small(item.aliases.join("、"));
                         }
                         ui.label(&item.description);
-                        if ui.link(&item.quote).on_hover_text("跳到原文").clicked() {
+                        if ui.link(format!("查看原文 · {}", item.quote)).clicked() {
                             jump = Some((chapter.book.clone(), item.loc));
                         }
                     });

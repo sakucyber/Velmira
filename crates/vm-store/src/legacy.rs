@@ -494,7 +494,7 @@ fn insert_bookmark(
         report.skipped_positions += 1;
         return Ok(());
     };
-    if database::paragraph_len(new, book_id, &loc)?.is_none_or(|len| loc.off > len) {
+    if database::mark_paragraph(new, book_id, &loc)?.is_none_or(|len| loc.off > len) {
         report.skipped_positions += 1;
         return Ok(());
     }
@@ -527,7 +527,7 @@ fn copy_annotations(
         let color = database::text_column(row, 7)?;
         let selected = database::text_column(row, 5)?;
         if end <= i64::from(loc.off)
-            || database::paragraph_len(new, book_id, &loc)?.is_none_or(|len| end > i64::from(len))
+            || database::mark_paragraph(new, book_id, &loc)?.is_none_or(|len| end > i64::from(len))
             || selected.chars().count() as i64 != end - i64::from(loc.off)
             || !matches!(color, "yellow" | "green" | "blue" | "pink")
         {

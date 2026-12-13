@@ -1,8 +1,8 @@
 use crossbeam_channel::{bounded, Receiver, Sender};
 use eframe::egui;
 use std::{path::PathBuf, sync::Arc, thread, time::Instant};
-use vm_core::{ImportedText, Loc};
-use vm_text::{IllustrationAnchor, PageBox, PageLayout, Paginator, RasterPage};
+use vm_core::Loc;
+use vm_text::{IllustrationAnchor, PageBox, PageLayout, Paginator};
 
 #[cfg(target_os = "android")]
 pub const CJK_FONT: &[u8] = include_bytes!("../assets/VelmiraCJK-Regular.ttf");
@@ -56,7 +56,7 @@ pub struct RenderedPage {
     pub index: usize,
     pub count: usize,
     pub start: Loc,
-    pub raster: RasterPage,
+    pub image: egui::ColorImage,
     pub missing_glyphs: usize,
     pub layout: Arc<PageLayout>,
     pub layout_ms: Option<f64>,
@@ -84,16 +84,15 @@ impl LayoutWorker {
         thread::Builder::new()
             .name("velmira-layout".into())
             .spawn(move || {
-                let mut paginator = None;
+                // Initialize the font system while the store is opening or
+                // importing, instead of blocking preparation of the first page.
+                let mut paginator = if let Some(font) = custom_font() {
+                    Paginator::new_with_font_data(Some(font))
+                } else {
+                    Paginator::from_static_font_data(cjk_font())
+                };
                 let mut layout = None;
                 for (request, command) in commands {
-                    let paginator = paginator.get_or_insert_with(|| {
-                        if let Some(font) = custom_font() {
-                            Paginator::new_with_font_data(Some(font))
-                        } else {
-                            Paginator::from_static_font_data(cjk_font())
-                        }
-                    });
                     let result = (|| {
                         let (position, color, layout_ms) = match command {
                             LayoutCommand::Reflow {
@@ -134,10 +133,16 @@ impl LayoutWorker {
                         let raster = paginator
                             .rasterize_page(layout, index, color)
                             .map_err(|error| error.to_string())?;
+                        // Convert to premultiplied color off the UI thread. The
+                        // render loop can then transfer the image directly to egui.
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [raster.width as usize, raster.height as usize],
+                            &raster.rgba,
+                        );
                         Ok(RenderedPage {
                             index,
                             start,
-                            raster,
+                            image,
                             layout_ms,
                             count: layout.page_count(),
                             missing_glyphs: layout.missing_glyphs(),
@@ -174,7 +179,7 @@ pub enum ImportRequest {
 }
 
 pub enum ImportBook {
-    Text(ImportedText),
+    Text { path: PathBuf, bytes: u64 },
     Epub(PathBuf),
     Fb2(PathBuf),
     Comic(PathBuf),
@@ -187,9 +192,10 @@ pub fn import_book(path: PathBuf) -> Result<ImportBook, String> {
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("txt") => vm_format::read_txt(&path)
-            .map(ImportBook::Text)
-            .map_err(|e| e.to_string()),
+        Some("txt") => {
+            let bytes = path.metadata().map_err(|error| error.to_string())?.len();
+            Ok(ImportBook::Text { path, bytes })
+        }
         Some("epub") => Ok(ImportBook::Epub(path)),
         Some("fb2") => Ok(ImportBook::Fb2(path)),
         Some("cbz") => Ok(ImportBook::Comic(path)),

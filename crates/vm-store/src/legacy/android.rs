@@ -624,7 +624,7 @@ fn copy_annotation(
         return Ok(());
     };
     if item.end_offset <= loc.off
-        || database::paragraph_len(db, book_id, &loc)?.is_none_or(|len| item.end_offset > len)
+        || database::mark_paragraph(db, book_id, &loc)?.is_none_or(|len| item.end_offset > len)
         || !matches!(item.color.as_str(), "yellow" | "green" | "blue" | "pink")
     {
         report.skipped_positions += 1;

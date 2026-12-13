@@ -133,100 +133,123 @@ impl ShelfCovers {
         let night = ui.visuals().dark_mode;
         let p = crate::theme::palette(night);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-        let painter = ui.painter();
-
-        let cloth_day = [
-            Color32::from_rgb(122, 81, 56),
-            Color32::from_rgb(53, 103, 95),
-            Color32::from_rgb(111, 70, 93),
-            Color32::from_rgb(53, 82, 124),
-            Color32::from_rgb(128, 106, 58),
-            Color32::from_rgb(88, 90, 112),
-            Color32::from_rgb(146, 82, 70),
-            Color32::from_rgb(72, 100, 74),
-        ];
-        let index = book.id.bytes().fold(0u64, |hash, byte| {
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
+        let painter = ui.painter_at(rect);
+        let seed = book.id.bytes().fold(0u64, |hash, byte| {
             hash.wrapping_mul(31).wrapping_add(u64::from(byte))
-        }) as usize
-            % cloth_day.len();
-        let base = if night {
-            crate::theme::mix(cloth_day[index], Color32::from_rgb(16, 18, 23), 0.55)
-        } else {
-            cloth_day[index]
-        };
-        let ink = if night {
-            Color32::from_rgb(238, 232, 220)
-        } else {
-            Color32::from_rgb(248, 243, 232)
-        };
+        });
+        // A small, stable landscape for books without artwork. Ink and paper
+        // are drawn as geometry so scrolling never retains a bitmap per TXT.
+        let colors = [
+            (33, 92, 86),
+            (51, 77, 111),
+            (117, 63, 64),
+            (77, 78, 110),
+            (117, 83, 50),
+            (54, 88, 102),
+            (71, 93, 69),
+            (119, 70, 84),
+        ];
+        let (r, g, b) = colors[seed as usize % colors.len()];
+        let base = crate::theme::mix(
+            Color32::from_rgb(r, g, b),
+            p.bg,
+            if night { 0.32 } else { 0.0 },
+        );
+        let ink = Color32::from_rgb(255, 247, 222);
+        let pos = |x: f32, y: f32| rect.min + egui::vec2(size.x * x, size.y * y);
+        let radius = (size.x * 0.065).clamp(4.0, 10.0);
+        painter.rect_filled(rect, radius, base);
+        let golden = crate::theme::mix(ink, Color32::from_rgb(240, 147, 80), 0.4);
+        let sun = pos(0.32 + (seed >> 8 & 31) as f32 * 0.014, 0.59);
+        painter.circle_stroke(
+            sun,
+            size.x * 0.135,
+            egui::Stroke::new(0.8_f32, crate::theme::mix(base, golden, 0.46)),
+        );
+        painter.circle_filled(sun, size.x * 0.098, golden);
 
-        painter.rect_filled(rect, 10.0, base);
+        // Triangle strips avoid the seams between adjacent polygons.
+        for (layer, tint) in [
+            crate::theme::mix(base, ink, if night { 0.20 } else { 0.33 }),
+            crate::theme::mix(base, ink, if night { 0.09 } else { 0.15 }),
+            crate::theme::mix(base, Color32::BLACK, 0.19),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut mesh = egui::Mesh::default();
+            let phase = (seed >> (layer * 6 + 12) & 63) as f32 * 0.1;
+            for step in 0..=36u32 {
+                let x = step as f32 / 36.0;
+                let y = 0.64
+                    + layer as f32 * 0.09
+                    + 0.052 * (x * 6.6 + phase).sin()
+                    + 0.027 * (x * 19.0 + phase).cos()
+                    + 0.009 * (x * 51.0 + phase).sin();
+                mesh.colored_vertex(pos(x, y), tint);
+                mesh.colored_vertex(pos(x, 0.92), tint);
+                if step > 0 {
+                    let i = step * 2;
+                    mesh.add_triangle(i - 2, i - 1, i);
+                    mesh.add_triangle(i, i - 1, i + 1);
+                }
+            }
+            painter.add(mesh);
+        }
+        let edge = crate::theme::mix(base, Color32::BLACK, 0.19);
         painter.rect_filled(
-            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), rect.height() * 0.45)),
-            10.0,
-            Color32::from_white_alpha(if night { 10 } else { 22 }),
+            egui::Rect::from_min_max(pos(0.0, 0.9), rect.max),
+            egui::CornerRadius {
+                sw: radius as u8,
+                se: radius as u8,
+                ..Default::default()
+            },
+            edge,
         );
-        let spine = egui::Rect::from_min_size(rect.min, egui::vec2(10.0, rect.height()));
-        painter.rect_filled(spine, 0.0, crate::theme::mix(base, Color32::BLACK, 0.28));
         painter.line_segment(
-            [
-                rect.min + egui::vec2(10.5, 0.0),
-                rect.min + egui::vec2(10.5, rect.height()),
-            ],
-            egui::Stroke::new(
-                1.0_f32,
-                Color32::from_white_alpha(if night { 26 } else { 60 }),
-            ),
+            [pos(0.08, 0.01), pos(0.08, 0.99)],
+            egui::Stroke::new(size.x * 0.028, Color32::from_black_alpha(43)),
         );
-        let chars: Vec<char> = book.title.chars().take(28).collect();
-        let lines: Vec<String> = chars
-            .chunks(7)
-            .take(4)
-            .map(|chunk| chunk.iter().collect())
-            .collect();
-        let area = egui::Rect::from_min_max(
-            rect.min + egui::vec2(14.0, 30.0),
-            rect.max - egui::vec2(8.0, 26.0),
+        painter.line_segment(
+            [pos(0.097, 0.01), pos(0.097, 0.99)],
+            egui::Stroke::new(0.8_f32, Color32::from_white_alpha(75)),
         );
-        let line_h = 23.0;
-        let start_y = area.center().y - (lines.len() as f32 - 1.0) * line_h * 0.5;
-        for (i, line) in lines.iter().enumerate() {
-            painter.text(
-                egui::pos2(area.center().x, start_y + i as f32 * line_h),
-                egui::Align2::CENTER_CENTER,
-                line,
-                egui::FontId::proportional(15.0),
+        let title = egui::Rect::from_min_max(pos(0.17, 0.085), pos(0.94, 0.46));
+        let mut layout = egui::text::LayoutJob::simple(
+            book.title.chars().take(100).collect(),
+            egui::FontId::proportional((size.x * 0.126).clamp(10.0, 22.0)),
+            ink,
+            title.width(),
+        );
+        layout.wrap.max_rows = 3;
+        layout.wrap.break_anywhere = true;
+        let galley = painter.layout_job(layout);
+        painter
+            .with_clip_rect(title.intersect(ui.clip_rect()))
+            .galley(
+                title.left_center() - egui::vec2(0.0, galley.size().y / 2.0),
+                galley,
                 ink,
             );
-        }
-        let badge_text = book.format.as_str().to_ascii_uppercase();
-        let badge =
-            egui::Rect::from_min_size(rect.max - egui::vec2(42.0, 24.0), egui::vec2(34.0, 16.0));
-        painter.rect_filled(
-            badge,
-            4.0,
-            if night {
-                Color32::from_black_alpha(120)
-            } else {
-                Color32::from_white_alpha(210)
-            },
+        painter.line_segment(
+            [pos(0.17, 0.47), pos(0.36, 0.47)],
+            egui::Stroke::new(1.5_f32, golden),
         );
         painter.text(
-            badge.center(),
-            egui::Align2::CENTER_CENTER,
-            badge_text,
-            egui::FontId::proportional(9.0),
-            if night {
-                ink
-            } else {
-                crate::theme::mix(base, Color32::BLACK, 0.3)
-            },
+            pos(0.92, 0.93),
+            egui::Align2::RIGHT_CENTER,
+            book.format.as_str().to_ascii_uppercase(),
+            egui::FontId::proportional((size.x * 0.075).clamp(8.0, 11.0)),
+            ink,
         );
         painter.rect_stroke(
             rect,
-            10,
-            egui::Stroke::new(1.0_f32, p.line),
-            egui::StrokeKind::Middle,
+            radius,
+            egui::Stroke::new(0.75_f32, Color32::from_black_alpha(30)),
+            egui::StrokeKind::Inside,
         );
         response
     }

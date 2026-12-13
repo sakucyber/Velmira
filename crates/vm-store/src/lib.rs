@@ -5,8 +5,10 @@ mod covers;
 mod database;
 mod illustrations;
 mod legacy;
+mod packed;
 mod reading_marks;
 mod replication;
+mod search_worker;
 
 use std::{path::PathBuf, thread};
 
@@ -126,6 +128,9 @@ pub enum Command {
         book: ImportedText,
         author: Option<String>,
     },
+    ImportTxt {
+        path: PathBuf,
+    },
     ImportEpub {
         path: PathBuf,
     },
@@ -229,6 +234,7 @@ impl Command {
             Self::SetBookStatus { .. } => "set_book_status",
             Self::InsertBook { .. }
             | Self::InsertEpub { .. }
+            | Self::ImportTxt { .. }
             | Self::ImportEpub { .. }
             | Self::ImportFb2 { .. }
             | Self::ImportCbz { .. } => "insert_book",
@@ -292,6 +298,7 @@ pub enum Event {
         ordinal: u32,
         image: IllustrationImage,
     },
+    ImportProgress(u8),
     BookInserted {
         book: BookSummary,
         duplicate: bool,
@@ -384,7 +391,7 @@ pub struct Store {
 impl Store {
     /// Initialization happens on the storage thread. Check for `Ready` or an
     /// `Error` with operation `open_database` before using the library.
-    pub fn spawn(path: PathBuf, wake: impl Fn() + Send + 'static) -> Result<Self> {
+    pub fn spawn(path: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Result<Self> {
         let (commands, incoming) = bounded(COMMAND_CAPACITY);
         let (outgoing, events) = bounded(EVENT_CAPACITY);
         thread::Builder::new()
@@ -411,7 +418,7 @@ fn run_worker(
     path: PathBuf,
     incoming: Receiver<Command>,
     outgoing: Sender<Event>,
-    wake: impl Fn(),
+    wake: impl Fn() + Send + Sync + 'static,
 ) {
     let mut db = match database::open(&path) {
         Ok(db) => db,
@@ -429,15 +436,83 @@ fn run_worker(
     }
     wake();
 
+    let wake = std::sync::Arc::new(wake);
+    let mut searches = None::<search_worker::Worker>;
     let blobs = path.with_extension("comic-blobs");
     let mut comics = comics::ComicReader::default();
-    for command in incoming {
+    let mut checkpoint = false;
+    loop {
+        let command = if checkpoint {
+            match incoming.recv_timeout(std::time::Duration::from_millis(300)) {
+                Ok(command) => command,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    checkpoint = false;
+                    // A busy reader can defer the remainder to SQLite's next
+                    // automatic checkpoint. Never block on it here.
+                    let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
+                    continue;
+                }
+            }
+        } else if let Ok(command) = incoming.recv() {
+            command
+        } else {
+            break;
+        };
+        if let Command::Search {
+            book_id, chapter, ..
+        } = &command
+        {
+            if chapter.is_none() && packed::contains(&db, book_id).unwrap_or(false) {
+                if searches.is_none() {
+                    searches =
+                        search_worker::Worker::spawn(path.clone(), outgoing.clone(), wake.clone())
+                            .ok();
+                }
+                if let Some(worker) = &searches {
+                    worker.submit(command);
+                    continue;
+                }
+            } else if let Some(worker) = &searches {
+                worker.cancel();
+            }
+        } else if matches!(&command, Command::OpenBook { .. }) {
+            if let Some(worker) = &searches {
+                worker.cancel();
+            }
+        }
         let operation = command.operation();
+        let mut last = 0;
+        let mut progress = |percent: u8| {
+            if percent > last
+                && outgoing
+                    .try_send(Event::ImportProgress(percent.min(99)))
+                    .is_ok()
+            {
+                last = percent;
+                wake();
+            }
+        };
         let event =
-            handle(&mut db, &blobs, &mut comics, command).unwrap_or_else(|error| Event::Error {
-                operation,
-                message: error.to_string(),
+            handle(&mut db, &blobs, &mut comics, command, &mut progress).unwrap_or_else(|error| {
+                Event::Error {
+                    operation,
+                    message: error.to_string(),
+                }
             });
+        checkpoint |= matches!(&event, Event::BookInserted { book, duplicate: false } if book.format == BookFormat::Txt);
+        if let Event::BookOpened { book, .. } = &event {
+            if book.format == BookFormat::Txt && packed::contains(&db, &book.id).unwrap_or(false) {
+                if searches.is_none() {
+                    searches =
+                        search_worker::Worker::spawn(path.clone(), outgoing.clone(), wake.clone())
+                            .ok();
+                }
+                if let Some(worker) = &searches {
+                    worker.warm(book.id.clone());
+                }
+            }
+        }
         if outgoing.send(event).is_err() {
             break;
         }
@@ -450,6 +525,7 @@ fn handle(
     blobs: &std::path::Path,
     comics: &mut comics::ComicReader,
     command: Command,
+    progress: &mut dyn FnMut(u8),
 ) -> Result<Event> {
     Ok(match command {
         Command::ListBooks { offset } => {
@@ -495,6 +571,10 @@ fn handle(
         }
         Command::InsertEpub { book, author } => {
             let (book, duplicate) = database::insert_text(db, book, BookFormat::Epub, author)?;
+            Event::BookInserted { book, duplicate }
+        }
+        Command::ImportTxt { path } => {
+            let (book, duplicate) = packed::import(db, &path, progress)?;
             Event::BookInserted { book, duplicate }
         }
         Command::ImportEpub { path } => {

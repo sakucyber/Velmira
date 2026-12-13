@@ -26,6 +26,7 @@ pub struct SettingsState {
     pub nav_expanded: bool,
     pub compact_shelf: bool,
     pub reader_sidebar_open: bool,
+    pub cli_enabled: bool,
     devices: Vec<Device>,
     invite: Option<PairingCode>,
 }
@@ -49,6 +50,7 @@ impl SettingsState {
             nav_expanded,
             compact_shelf,
             reader_sidebar_open,
+            cli_enabled: false,
             invite: None,
             devices: vec![local_device()],
         }
@@ -92,6 +94,9 @@ fn local_device() -> Device {
 }
 
 pub enum Action {
+    ReadingCloud,
+    Terminal,
+    Guide,
     Pair,
     Revoke(String),
 }
@@ -145,17 +150,30 @@ pub fn show(ui: &mut egui::Ui, state: &mut SettingsState, night: bool) -> Option
         .show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(820.0));
             ui.add_space(tokens.space_sm);
+            let mut utility = None;
             ui::section_header(ui, palette, "界面与导航", None);
             ui::card(ui, palette, tokens, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.checkbox(&mut state.nav_expanded, "启动时展开侧边栏");
                 ui.checkbox(&mut state.compact_shelf, "使用紧凑书架");
                 ui.checkbox(&mut state.reader_sidebar_open, "阅读时默认显示目录");
+                ui.checkbox(&mut state.cli_enabled, "启用交互式命令行（CLI）");
+                if state.cli_enabled {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("打开阅读终端").clicked() {
+                            utility = Some(Action::Terminal);
+                        }
+                        ui.weak("方向键导航 · Esc 菜单 · 支持鼠标");
+                    });
+                }
+                if ui.button("重新查看操作提示").clicked() {
+                    utility = Some(Action::Guide);
+                }
             });
 
             ui.add_space(tokens.space_lg);
             ui::section_header(ui, palette, "离线与同步", None);
-            let action = if ui.available_width() >= 660.0 {
+            let mut action = if ui.available_width() >= 660.0 {
                 ui.columns(2, |columns| {
                     let revoke = device_list(&mut columns[0], palette, tokens, &state.devices);
                     let pair =
@@ -175,9 +193,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut SettingsState, night: bool) -> Option
                 ui.set_min_width(ui.available_width());
                 ui.label("书籍、阅读记录、模型配置和配对信息默认保存在本机。");
                 ui.label("使用 AI 功能时，相关内容会发送给所选模型服务。");
+                if ui.button("人物、地点与朗读").clicked() {
+                    action = Some(Action::ReadingCloud);
+                }
             });
             ui.add_space(tokens.space_sm);
-            action
+            utility.or(action)
         })
         .inner
 }

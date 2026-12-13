@@ -11,6 +11,11 @@
         android:label="Velmira Native"
         android:theme="@style/VelmiraNativeTheme">
         <activity
+            android:name="dev.velmira.nativeapp.MainActivity$TextEditor"
+            android:configChanges="density|keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize|stateAlwaysVisible" />
+        <activity
             android:name=".MainActivity"
             android:configChanges="density|keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
             android:exported="true"

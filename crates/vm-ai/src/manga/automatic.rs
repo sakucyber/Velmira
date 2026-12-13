@@ -116,6 +116,7 @@ pub enum Stage {
     Reading,
     Storyboard,
     Rendering,
+    PageReady,
 }
 
 pub struct Job {
@@ -246,6 +247,9 @@ impl Job {
                         return Ok(false);
                     }
                     notify(progress, chapter, Stage::Rendering);
+                    if paused() {
+                        return Ok(false);
+                    }
                     let image = render(
                         page.draft.storyboard.as_ref().expect("stored storyboard"),
                         page.draft.layout,
@@ -259,6 +263,7 @@ impl Job {
                     return Ok(progress);
                 }
                 progress.done += 1;
+                notify(progress, chapter, Stage::PageReady);
             }
         }
         Ok(progress)

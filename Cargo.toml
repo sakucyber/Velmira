@@ -24,3 +24,28 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Keep latency-sensitive loops vectorized on low-power readers.
+[profile.release.package.vm-format]
+opt-level = 3
+
+[profile.release.package.vm-store]
+opt-level = 3
+
+[profile.release.package.vm-text]
+opt-level = 3
+
+[profile.release.package.blake3]
+opt-level = 3
+
+[profile.release.package.zstd-sys]
+opt-level = 3
+
+[profile.release.package.simdutf8]
+opt-level = 3
+
+[profile.release.package.velmira-native]
+opt-level = 3
+
+[profile.release.package.velmira-android]
+opt-level = 3

@@ -23,8 +23,9 @@ This project was developed with assistance from Codex.
 
 ### Local library
 
-- Import TXT, EPUB, and CBZ files directly into your library.
-- Detect TXT encodings, remove front matter, split chapters, and index paragraphs.
+- Import TXT, EPUB, FB2, and CBZ files directly into your library.
+- Import TXT in chunks with no fixed file size cutoff. Velmira asks for confirmation starting at 64 MiB and on Android when the provider reports an unknown length. Leave room for temporary copies and the local database.
+- Search large books in the background and return to your last reading position even if the source file has moved.
 - Display EPUB tables of contents, text, and illustrations, with safe handling of resource references.
 - Import uncompressed `.fb2` files with chapters, title, author, and embedded cover in current desktop and Android builds from `main`.
 - Sort CBZ images in natural filename order and read them page by page.
@@ -45,6 +46,15 @@ This project was developed with assistance from Codex.
 - Navigate pages, zoom and scroll, and track comic reading progress separately.
 - Open CBZ projects exported from Velmira.
 
+### Reading cards, speech and split previews
+
+1. Set up an OpenAI-compatible cloud service under Settings → Models. Bind a text model for summaries or replies. Creation also needs planning and image tasks. Basic reading works offline.
+2. Open the character, place and narration panel. On first use, review the consent prompt. After approval the reader analyzes up to 4,000 characters of a settled page. Select an underlined character or place to see a description and a source quote. You can revoke consent at any time.
+3. To hear new lines as they arrive, configure a speech model supporting /audio/speech with 24 kHz mono, little-endian 16-bit PCM. Voice slots are narrator, warm, bright, deep, and calm. Speech credentials last for the current session.
+4. In a novel, choose Create or More on desktop, or open reader settings on Android. Comics use the selected chapters. The two episode modes use a selection or the visible page for cinematic or illustrated storyboards with camera moves, captions and optional narration. Read on the left while frames arrive on the right. Replay completed episodes in the app. On desktop, export MP4 with an FFmpeg build supporting libx264 and AAC.
+
+Creation sends excerpts, descriptions and spoken lines to the relevant configured services. Usage charges may apply. Episode previews use temporary files, so export before switching projects or exiting. The introductory guide can be skipped or reopened in settings.
+
 ### AI-assisted novel-to-comic conversion
 
 - Create a storyboard of 2–6 panels from the current passage.
@@ -54,7 +64,7 @@ This project was developed with assistance from Codex.
 - Configure requests per minute (RPM), concurrency limits, retries, cooldowns, and failover.
 - Export comics as CBZ and import them into the local library.
 
-Configure providers, model pools, and task routing in Models & Connections. Model pool settings are stored in `ai-model-pool.json` in the application data directory. This file stores references to API keys. On Windows, the app can protect keys entered in the interface using the Windows Data Protection API (DPAPI). Velmira can still read the following legacy connection format.
+Configure providers, model pools, and task routing in Settings → Models. Model pool settings are stored in `ai-model-pool.json` in the application data directory. This file stores references to API keys. On Windows, the app can protect keys entered in the interface using the Windows Data Protection API (DPAPI). Velmira can still read the following legacy connection format.
 
 ```json
 {
@@ -112,7 +122,7 @@ cargo test --workspace --locked
 
 On Windows, the executable is `target/release/velmira-native.exe`. On Linux and macOS, it is `target/release/velmira-native`.
 
-Linux builds in CI use `libgl1-mesa-dev`, `libegl1-mesa-dev`, `libxkbcommon-dev`, `libx11-dev`, and `libwayland-dev`. File dialogs use `xdg-desktop-portal`.
+Linux builds in CI use `libasound2-dev`, `libgl1-mesa-dev`, `libegl1-mesa-dev`, `libxkbcommon-dev`, `libx11-dev`, and `libwayland-dev`. File dialogs use `xdg-desktop-portal`.
 
 ## Run
 
@@ -142,9 +152,20 @@ Common command-line options include the following.
 --unpair-device ID
 ```
 
+### Interactive terminal
+
+Enable the interactive CLI in the desktop interface settings and select Open reading terminal, or launch it directly.
+
+~~~sh
+velmira-native --cli
+velmira-native --cli --import "book.txt"
+~~~
+
+Use Up and Down to select a book or scroll, Left and Right to change shelf pages or chapters, Enter to read, Page Up and Page Down to turn pages, Esc for the menu, and Q to quit. Click a book or either side of a page, or use the scroll wheel. The agent commands still provide JSON output for scripts.
+
 ### Desktop automation
 
-Configure text and image tasks in Models & Connections, then use the Agent CLI to find the book ID and run a resumable job. Chapter indices are zero-based. Export once the job reports completion.
+Configure text and image tasks in Settings → Models, then use the Agent CLI to find the book ID and run a resumable job. Chapter indices are zero-based. Export once the job reports completion.
 
 ```sh
 velmira-native agent books

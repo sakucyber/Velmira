@@ -57,6 +57,13 @@ pub fn decode_page(bytes: &[u8], max_edge: u32) -> Result<RgbaImage, MediaError>
     if !(1..=MAX_OUTPUT_EDGE).contains(&max_edge) {
         return Err(MediaError::InvalidOutputEdge);
     }
+    // Covers, inline art, comics and video exports can originate on different
+    // workers. Decode just one source bitmap at a time, then release the slot
+    // before returning its smaller display image.
+    static DECODER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _permit = DECODER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let format = image::guess_format(bytes).map_err(|_| MediaError::UnsupportedFormat)?;
     let (bitmap, orientation) = match format {
         ImageFormat::Jpeg => decode_jpeg(bytes, max_edge)?,

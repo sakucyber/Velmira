@@ -829,29 +829,26 @@ impl Models {
             let original = config.task_bindings.get(task);
             let mut pool = original.map(|binding| binding.pool.clone());
             let mut strategy = original.map_or(PoolStrategy::Ordered, |binding| binding.strategy);
-            ui.horizontal_wrapped(|ui| {
-                egui::ComboBox::from_id_salt(("android-task-pool", task))
-                    .selected_text(pool.as_deref().unwrap_or("未绑定"))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut pool, None, "未绑定");
-                        for id in choices {
-                            ui.selectable_value(&mut pool, Some(id.clone()), id);
-                        }
-                    });
-                if pool.is_some() {
-                    let label = ROUTE_STRATEGIES
-                        .iter()
-                        .find(|(value, _)| *value == strategy)
-                        .map_or("", |(_, label)| *label);
-                    egui::ComboBox::from_id_salt(("android-task-strategy", task))
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            for (value, label) in ROUTE_STRATEGIES {
-                                ui.selectable_value(&mut strategy, value, label);
-                            }
-                        });
+            // The choices expand in the page, keeping touch targets available
+            // without a floating list over the next task.
+            egui::CollapsingHeader::new(format!(
+                "模型池 · {}",
+                pool.as_deref().unwrap_or("未绑定")
+            ))
+            .id_salt(("android-task-pool", task))
+            .show(ui, |ui| {
+                ui.selectable_value(&mut pool, None, "未绑定");
+                for id in choices {
+                    ui.selectable_value(&mut pool, Some(id.clone()), id);
                 }
             });
+            if pool.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    for (value, label) in ROUTE_STRATEGIES {
+                        ui.selectable_value(&mut strategy, value, label);
+                    }
+                });
+            }
             if pool.as_deref() != original.map(|binding| binding.pool.as_str())
                 || original.is_some_and(|binding| binding.strategy != strategy)
             {

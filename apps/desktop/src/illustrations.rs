@@ -71,7 +71,14 @@ impl Illustrations {
         self.error = Some(error);
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> Option<Command> {
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Command> {
+        if !self.is_open() {
+            return None;
+        }
+        if crate::insights::pane_header(ui, "本章插图", "关闭") {
+            self.close();
+            return None;
+        }
         let (book_id, chapter) = self.chapter.as_ref()?;
         if let Some(decoded) = &self.decoded {
             match decoded.try_recv() {
@@ -79,7 +86,7 @@ impl Illustrations {
                     self.decoded = None;
                     match result {
                         Ok(image) => {
-                            self.texture = Some(ctx.load_texture(
+                            self.texture = Some(ui.ctx().load_texture(
                                 "epub-illustration",
                                 ColorImage::from_rgba_unmultiplied(
                                     [image.width as usize, image.height as usize],
@@ -98,71 +105,64 @@ impl Illustrations {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        let mut open = true;
         let mut request = None;
-        let max = ctx.screen_rect().size() * 0.75;
-        egui::Window::new("本章插图")
-            .open(&mut open)
-            .default_width(520.0_f32.min(max.x))
-            .max_size(max)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(max.y)
-                    .show(ui, |ui| {
-                        if let Some(entries) = &self.entries {
-                            if entries.is_empty() {
-                                ui.label("本章没有已导入的插图。");
+        let max_height = ui.available_height().max(180.0) * 0.70;
+        egui::ScrollArea::vertical()
+            .id_salt("chapter-illustrations")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                if let Some(error) = &self.error {
+                    ui.label(error);
+                } else if let Some(image) = &self.texture {
+                    let size = image.size_vec2();
+                    let scale = (ui.available_width() / size.x)
+                        .min(max_height / size.y)
+                        .clamp(0.0, 1.0);
+                    ui.vertical_centered(|ui| ui.image((image.id(), size * scale)));
+                } else if self.entries.is_none() || self.selected.is_some() {
+                    ui.spinner();
+                }
+                if let Some(entries) = &self.entries {
+                    if entries.is_empty() {
+                        ui.label("本章没有已导入的插图。");
+                    }
+                    let pending =
+                        self.selected.is_some() && self.texture.is_none() && self.error.is_none();
+                    ui.add_enabled_ui(!pending, |ui| {
+                        for entry in entries {
+                            let alt = entry.alt.trim();
+                            let label = format!(
+                                "插图 {} · 第 {} 段前",
+                                entry.ordinal + 1,
+                                entry.before_para + 1
+                            );
+                            let label = if alt.is_empty() {
+                                label
+                            } else {
+                                format!("{label}  {alt}")
+                            };
+                            if ui
+                                .selectable_label(self.selected == Some(entry.ordinal), label)
+                                .clicked()
+                            {
+                                self.selected = Some(entry.ordinal);
+                                self.error = None;
+                                self.texture = None;
+                                ui.scroll_to_rect(
+                                    egui::Rect::from_min_size(ui.min_rect().min, egui::Vec2::ZERO),
+                                    Some(egui::Align::Min),
+                                );
+                                request = Some(Command::ReadIllustration {
+                                    book_id: book_id.clone(),
+                                    chapter: *chapter,
+                                    ordinal: entry.ordinal,
+                                });
                             }
-                            let pending = self.selected.is_some()
-                                && self.texture.is_none()
-                                && self.error.is_none();
-                            ui.add_enabled_ui(!pending, |ui| {
-                                for entry in entries {
-                                    let label = if entry.alt.trim().is_empty() {
-                                        format!("插图 {}", entry.ordinal + 1)
-                                    } else {
-                                        format!("插图 {} · {}", entry.ordinal + 1, entry.alt)
-                                    };
-                                    if ui
-                                        .selectable_label(
-                                            self.selected == Some(entry.ordinal),
-                                            label,
-                                        )
-                                        .on_hover_text(format!(
-                                            "正文位置：第 {} 段前",
-                                            entry.before_para + 1
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.selected = Some(entry.ordinal);
-                                        self.error = None;
-                                        self.texture = None;
-                                        request = Some(Command::ReadIllustration {
-                                            book_id: book_id.clone(),
-                                            chapter: *chapter,
-                                            ordinal: entry.ordinal,
-                                        });
-                                    }
-                                }
-                            });
-                        }
-                        if let Some(error) = &self.error {
-                            ui.label(error);
-                        } else if let Some(image) = &self.texture {
-                            let size = image.size_vec2();
-                            let scale = (ui.available_width() / size.x)
-                                .min((max.y * 0.8) / size.y)
-                                .clamp(0.0, 1.0);
-                            ui.image((image.id(), size * scale));
-                        } else if self.entries.is_none() || self.selected.is_some() {
-                            ui.spinner();
                         }
                     });
+                }
             });
-        if !open {
-            self.close();
-            return None;
-        }
         request
     }
 }

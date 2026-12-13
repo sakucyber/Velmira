@@ -83,7 +83,7 @@ pub(super) fn add_bookmark(
 ) -> Result<Bookmark> {
     let label = checked_text(label, MAX_LABEL_BYTES, "bookmark label")?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if database::paragraph_len(&tx, book_id, &loc)?.is_none_or(|len| loc.off > len) {
+    if database::mark_paragraph(&tx, book_id, &loc)?.is_none_or(|len| loc.off > len) {
         return Err(Error::Invalid("bookmark is outside a paragraph".into()));
     }
     tx.prepare_cached(
@@ -239,6 +239,7 @@ fn insert_annotations(
             if bytes > MAX_SELECTION_BYTES {
                 return Err(Error::Invalid("annotation selection is too long".into()));
             }
+            database::mark_paragraph(&tx, book_id, &loc)?;
             inserted.push(statement.query_row(
                 params![
                     book_id,

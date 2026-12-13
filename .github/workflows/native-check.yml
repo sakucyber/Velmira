@@ -25,7 +25,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev libx11-dev libwayland-dev
+          sudo apt-get install -y libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev libx11-dev libwayland-dev libasound2-dev
       - run: cargo +stable fmt --all --check
       - run: cargo +stable clippy --workspace --locked -- -D warnings
       - run: cargo +stable test --workspace --locked

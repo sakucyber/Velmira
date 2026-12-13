@@ -6,6 +6,7 @@ const RETURN_DURATION: f64 = 0.29;
 pub struct Opening {
     pub book_id: String,
     pub loaded: bool,
+    pub immediate: bool,
     origin: Option<Rect>,
     start: Option<f64>,
 }
@@ -15,6 +16,7 @@ impl Opening {
         Self {
             book_id,
             loaded: false,
+            immediate: false,
             origin,
             start: None,
         }
@@ -28,6 +30,11 @@ impl Opening {
     ) -> Option<Reveal> {
         let open = opening.as_mut().filter(|open| open.loaded && ready)?;
         if !screen.is_positive() {
+            return None;
+        }
+        if open.immediate {
+            *opening = None;
+            ctx.request_repaint();
             return None;
         }
         let now = ctx.input(|input| input.time);

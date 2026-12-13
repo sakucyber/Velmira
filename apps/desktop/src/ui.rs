@@ -2,6 +2,125 @@ use eframe::egui::{self, Color32, Response, RichText, Ui};
 
 use crate::theme::{mix, Palette, Tokens};
 
+pub fn continue_reading(
+    ui: &mut Ui,
+    p: Palette,
+    book: &vm_core::BookSummary,
+    loc: vm_core::Loc,
+    chinese: bool,
+) -> Response {
+    let (unit, name) = match book.format {
+        vm_core::BookFormat::Cbz => ("页", "Page"),
+        vm_core::BookFormat::Txt => ("节", "Part"),
+        _ => ("章", "Chapter"),
+    };
+    let at = loc.chapter.saturating_add(1);
+    let position = if chinese {
+        format!("第 {at} {unit} / 共 {} {unit}", book.chapter_count)
+    } else {
+        format!("{name} {at} / {}", book.chapter_count)
+    };
+    let ratio = (at as f32 / book.chapter_count.max(1) as f32).clamp(0.01, 1.0);
+    resume_card(ui, p, &book.title, &position, ratio, chinese)
+}
+
+pub fn resume_card(
+    ui: &mut Ui,
+    p: Palette,
+    title: &str,
+    position: &str,
+    ratio: f32,
+    chinese: bool,
+) -> Response {
+    use egui::{pos2, vec2, Align2, FontId, Rect, Stroke};
+    let width = ui.available_width();
+    let narrow = width < 400.0;
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, if narrow { 84.0 } else { 98.0 }),
+        egui::Sense::click(),
+    );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let paint = ui.painter_at(rect);
+    let active = response.hovered() || response.has_focus() || response.is_pointer_button_down_on();
+    paint.rect_filled(
+        rect,
+        16,
+        mix(p.accent_weak, p.accent, if active { 0.09 } else { 0.0 }),
+    );
+    let action = Rect::from_center_size(
+        rect.right_center() - vec2(if narrow { 58.0 } else { 78.0 }, 0.0),
+        vec2(if narrow { 92.0 } else { 112.0 }, 44.0),
+    );
+    paint.rect_filled(action, 22, p.accent);
+    paint.text(
+        action.center(),
+        Align2::CENTER_CENTER,
+        if chinese { "继续阅读" } else { "Resume" },
+        FontId::proportional(15.0),
+        p.on_accent,
+    );
+    let show_book = width > 480.0;
+    if show_book {
+        let spine = rect.left_center() + vec2(57.0, 5.0);
+        for side in [-1.0f32, 1.0] {
+            let top = spine + vec2(side * 29.0, -25.0);
+            let bottom = top + vec2(0.0, 40.0);
+            let page = [
+                spine - vec2(0.0, 17.0),
+                top,
+                bottom,
+                spine + vec2(0.0, 23.0),
+            ];
+            paint.add(egui::Shape::convex_polygon(
+                page.to_vec(),
+                p.surface,
+                Stroke::new(1.4_f32, p.accent),
+            ));
+            for y in [-5.0, 2.0, 9.0] {
+                paint.line_segment(
+                    [
+                        spine + vec2(side * 6.0, y),
+                        spine + vec2(side * 22.0, y - 4.0),
+                    ],
+                    Stroke::new(1.4_f32, mix(p.surface, p.accent, 0.45)),
+                );
+            }
+        }
+        paint.line_segment(
+            [spine + vec2(17.0, -23.0), spine + vec2(17.0, -9.0)],
+            Stroke::new(4.0_f32, p.danger),
+        );
+    }
+    let left = rect.left() + if show_book { 110.0 } else { 16.0 };
+    let width = (action.left() - left - if narrow { 12.0 } else { 24.0 }).max(1.0);
+    for (offset, text, color, size) in [
+        (0.14, title, p.ink, if narrow { 17.0 } else { 20.0 }),
+        (0.46, position, p.accent, 13.0),
+    ] {
+        let mut job = egui::text::LayoutJob::simple(
+            text.to_owned(),
+            FontId::proportional(size),
+            color,
+            width,
+        );
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        paint.galley(
+            pos2(left, rect.top() + offset * rect.height()),
+            paint.layout_job(job),
+            color,
+        );
+    }
+    let bar = Rect::from_min_size(pos2(left, rect.bottom() - 18.0), vec2(width, 4.0));
+    paint.rect_filled(bar, 2.0, mix(p.accent_weak, p.accent, 0.18));
+    paint.rect_filled(
+        Rect::from_min_size(bar.min, vec2(ratio * width, bar.height())),
+        2.0,
+        p.accent,
+    );
+    response
+}
+
 /// A thin progress track. `fraction` is clamped to `0..=1`.
 #[cfg(not(target_os = "android"))]
 pub fn progress_bar(ui: &mut Ui, palette: Palette, width: f32, fraction: f32) -> Response {
@@ -445,11 +564,7 @@ fn nav_rows(
         (NavAction::Library, "书架", "Library"),
         (NavAction::ReadingAi, "阅读 AI", "Reading AI"),
         (NavAction::Drama, "小说转漫剧", "Novel to video"),
-        (NavAction::Preferences, "阅读设置", "Reading"),
-        (NavAction::Models, "模型与连接", "Models"),
-        (NavAction::Settings, "界面与同步", "Interface & sync"),
-        (NavAction::Plugins, "插件", "Plugins"),
-        (NavAction::About, "关于", "About"),
+        (NavAction::Settings, "设置", "Settings"),
     ];
     let mut selected = None;
     let item_width = nav_item_width(expansion).min(ui.available_width());
@@ -662,6 +777,192 @@ pub fn validation_page(ui: &mut Ui, night: bool) {
         );
     });
     ui.add_space(tokens.space_xl);
+}
+
+pub struct Guide {
+    step: usize,
+    finished: bool,
+}
+
+impl Guide {
+    pub fn new(finished: bool) -> Self {
+        Self { step: 0, finished }
+    }
+    pub fn done(&self) -> bool {
+        self.finished
+    }
+    pub fn restart(&mut self) {
+        self.step = 0;
+        self.finished = false;
+    }
+
+    pub fn show(&mut self, root: &mut egui::Ui, chinese: bool) {
+        let ctx = root.ctx().clone();
+        if self.finished {
+            return;
+        }
+        let p = crate::theme::palette(ctx.style().visuals.dark_mode);
+        let text = |zh: &'static str, en: &'static str| if chinese { zh } else { en };
+        let pages=[
+            (text("让书架从一本书开始","Start with a book"),
+             text("点「导入书籍」选择 TXT、EPUB、FB2 或 CBZ。大文本会先征得确认，再分段存入本机，离线也能接着读。",
+             "Import a TXT, EPUB, FB2 or CBZ. Confirm large text imports once, then read offline from your local library.")),
+            (text("读到哪里，记到哪里","Keep your place"),
+             if cfg!(target_os="android"){
+                 "轻点左右两侧翻页，点中间打开工具栏。长按选择文字，添加笔记或书签。"
+             }else{
+                 text("点击页面两侧翻页，按 T 打开目录、F 搜索、B 加书签。拖选文字就能做批注。可在设置开启交互式终端。","Click page edges to turn. T opens contents, F searches, B bookmarks. Drag to annotate. Enable the interactive CLI in Settings.")
+             }),
+            (text("边读边看故事","Bring the story to life"),
+             text("在设置中配置云端服务。授权后点按人物或地点即可查看卡片。打开自动漫画、短剧或漫剧，左边读原文，右边看生成进度。",
+             "Set up your cloud service and opt in to reading cards. Open automatic comics or a short episode to see the story and preview side by side.")),
+        ];
+        let height = root.available_height();
+        egui::ScrollArea::vertical()
+            .id_salt("first-run")
+            .show(root, |ui| {
+                ui.add_space(((height - 400.0) * 0.36).max(0.0));
+                ui.vertical_centered(|ui| {
+                    let width = ui.available_width().min(502.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Velmira").size(18.0).strong().color(p.accent),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button(text("跳过", "Skip")).clicked() {
+                                            self.finished = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(10.0);
+                            let height = (ctx.screen_rect().height() * 0.20).clamp(54.0, 118.0);
+                            let (r, _) = ui.allocate_exact_size(
+                                egui::vec2(width, height),
+                                egui::Sense::hover(),
+                            );
+                            let painter = ui.painter_at(r);
+                            painter.rect_filled(r, 12, p.accent_weak);
+                            let center = r.center();
+                            let unit = (height / 100.0).min(width / 260.0);
+                            let point = |x, y| center + egui::vec2(x, y) * unit;
+                            let box_at = |x, y, w, h| {
+                                egui::Rect::from_center_size(point(x, y), egui::vec2(w, h) * unit)
+                            };
+                            for i in 0..3 {
+                                painter.circle_filled(
+                                    point(-118.0 + i as f32 * 104.0, 57.0),
+                                    unit * (56.0 + i as f32 * 10.0),
+                                    mix(p.accent, p.accent_weak, 0.70 + i as f32 * 0.08),
+                                );
+                            }
+                            painter.circle_filled(
+                                point(79.0, -23.0),
+                                unit * 12.0,
+                                Color32::from_rgb(224, 145, 99),
+                            );
+                            for side in [-1.0, 1.0] {
+                                painter.rect_filled(
+                                    box_at(side * 33.0, 3.0, 66.0, 67.0),
+                                    4,
+                                    p.accent,
+                                );
+                                painter.rect_filled(
+                                    box_at(side * 31.0, 0.0, 61.0, 64.0),
+                                    4,
+                                    p.surface,
+                                );
+                                for n in 0..6 {
+                                    if self.step == 2 && side > 0.0 {
+                                        continue;
+                                    }
+                                    let y = -20.0 + n as f32 * 8.0;
+                                    let length = if n == 5 { 38.0 } else { 53.0 };
+                                    painter.line_segment(
+                                        [point(side * 10.0, y), point(side * length, y)],
+                                        egui::Stroke::new(
+                                            1.8_f32 * unit,
+                                            if self.step == 1 && n == 2 {
+                                                p.accent
+                                            } else {
+                                                p.line
+                                            },
+                                        ),
+                                    );
+                                }
+                            }
+                            if self.step == 2 {
+                                painter.rect_filled(box_at(30.0, 0.0, 46.0, 50.0), 3, p.accent);
+                                painter.add(egui::Shape::convex_polygon(
+                                    vec![point(25.0, -9.0), point(39.0, 0.0), point(25.0, 9.0)],
+                                    p.on_accent,
+                                    egui::Stroke::NONE,
+                                ));
+                            }
+                            painter.rect_filled(
+                                box_at(-41.0, -24.0, 9.0, 24.0),
+                                1,
+                                Color32::from_rgb(204, 107, 83),
+                            );
+                            ui.add_space(13.0);
+                            ui.label(
+                                RichText::new(pages[self.step].0)
+                                    .size(22.0)
+                                    .strong()
+                                    .color(p.ink),
+                            );
+                            ui.add_space(5.0);
+                            ui.label(RichText::new(pages[self.step].1).size(15.0).color(p.muted));
+                            ui.add_space(16.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("0{} / 03", self.step + 1))
+                                        .color(p.muted),
+                                );
+                                ui.add_space(
+                                    (ui.available_width()
+                                        - if self.step > 0 { 202.0 } else { 116.0 })
+                                    .max(0.0),
+                                );
+                                if self.step > 0 && ui.button(text("上一步", "Back")).clicked() {
+                                    self.step -= 1;
+                                }
+                                let last = self.step + 1 == pages.len();
+                                let label = if last {
+                                    text("开始阅读", "Start reading")
+                                } else {
+                                    text("下一步", "Next")
+                                };
+                                if ui
+                                    .add_sized(
+                                        [104.0, 40.0],
+                                        egui::Button::new(RichText::new(label).color(p.on_accent))
+                                            .fill(p.accent),
+                                    )
+                                    .clicked()
+                                {
+                                    if last {
+                                        self.finished = true;
+                                    } else {
+                                        self.step += 1;
+                                    }
+                                }
+                            });
+                        },
+                    );
+                });
+            });
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.finished = true;
+        }
+    }
 }
 
 #[cfg(test)]

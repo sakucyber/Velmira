@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod adaptation;
 mod agent_cli;
+mod audio;
 #[path = "../../android/src/automatic_manga.rs"]
 mod automatic_manga;
 mod chapter_analysis;
@@ -10,6 +12,7 @@ mod drama;
 mod generate;
 mod icons;
 mod illustrations;
+mod insights;
 mod model_settings;
 mod opening;
 mod pairing_cli;
@@ -20,6 +23,9 @@ mod reading_ai;
 mod reading_preferences;
 mod selection_bar;
 mod settings;
+#[cfg(windows)]
+mod software;
+mod terminal;
 mod theme;
 mod ui;
 mod updates;
@@ -52,6 +58,7 @@ struct Options {
     bench: Option<PathBuf>,
     pairing: Option<pairing_cli::Command>,
     agent: Option<Vec<OsString>>,
+    cli: bool,
 }
 
 fn path_value(value: Option<OsString>, flag: &str) -> Result<PathBuf, String> {
@@ -68,9 +75,11 @@ fn options() -> Result<Option<Options>, String> {
     let mut bench = None;
     let mut pairing = None;
     let mut agent = None;
+    let mut cli = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--cli" | "cli") => cli = true,
             Some("agent") => {
                 agent = Some(args.collect());
                 break;
@@ -120,11 +129,15 @@ fn options() -> Result<Option<Options>, String> {
                 println!("velmira-native [--data-dir PATH] [--import BOOK] [--migrate-legacy OLD_DATA_DIR] [--bench-startup LOG.jsonl]");
                 println!("velmira-native [--data-dir PATH] [--pair-listen IP:PORT | --pair-connect IP:PORT | --paired-devices | --unpair-device ID]");
                 println!("velmira-native [--data-dir PATH] [--sync-listen IP:PORT PEER_ID | --sync-connect IP:PORT PEER_ID]");
+                println!("velmira-native [--data-dir PATH] --cli [--import BOOK.txt]");
                 println!("velmira-native [--data-dir PATH] agent <status|books|models|manga ...>");
                 return Ok(None);
             }
             _ => return Err(format!("Unknown option: {}", arg.to_string_lossy())),
         }
+    }
+    if cli && (agent.is_some() || pairing.is_some() || legacy.is_some() || bench.is_some()) {
+        return Err("--cli accepts --data-dir and --import BOOK.txt".into());
     }
     if pairing.is_some() && (import.is_some() || legacy.is_some() || bench.is_some()) {
         return Err("Pairing cannot run together with import, migration, or benchmarking.".into());
@@ -154,6 +167,7 @@ fn options() -> Result<Option<Options>, String> {
         bench,
         pairing,
         agent,
+        cli,
     }))
 }
 
@@ -170,6 +184,8 @@ fn socket_address(value: Option<OsString>, flag: &str) -> Result<std::net::Socke
         .ok_or_else(|| format!("{flag} needs a numeric IP:PORT. Use [IP]:PORT for IPv6."))
 }
 
+const LARGE_TXT_CONFIRM: u64 = 64 * 1024 * 1024;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let options = match options() {
@@ -180,6 +196,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(error.into());
         }
     };
+    if options.cli {
+        return terminal::run(&options.data_dir, options.import).map_err(Into::into);
+    }
     if let Some(args) = options.agent {
         pairing_cli::attach_console();
         let args = args
@@ -198,6 +217,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(command) = options.pairing {
         pairing_cli::attach_console();
         return pairing_cli::run(command, &options.data_dir);
+    }
+    // Use a bounded CPU surface on Windows. This works on machines without a
+    // suitable OpenGL driver and leaves room in the process budget for video.
+    #[cfg(windows)]
+    if std::env::var_os("VELMIRA_RENDERER").as_deref() != Some(std::ffi::OsStr::new("glow")) {
+        return software::run(move |ctx| {
+            let mut app = App::new(ctx, start, options)?;
+            Ok(Box::new(move |ctx| app.draw(ctx)))
+        });
     }
     let window = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
@@ -227,18 +255,23 @@ struct App {
     nav_expanded: bool,
     reader_sidebar_open: bool,
     reader_settings_open: bool,
-    reader_settings_anchor: egui::Rect,
+    reader_tools: Option<ReaderTools>,
+    shelf_filters: bool,
     compact_shelf: bool,
     saved_preferences: preferences::SavedPreferences,
+    guide: ui::Guide,
     view: View,
     view_entered: f64,
     book_list: Vec<BookSummary>,
+    recent: Option<BookSummary>,
     has_more: bool,
     list_pending: bool,
     shelf_filter: ShelfFilter,
     shelf_query: String,
     renaming: Option<(String, String)>,
     reader: Reader,
+    insights: insights::Insights,
+    adaptation: adaptation::Adaptation,
     comic: comic::Comic,
     companion: Companion,
     generator: generate::Generator,
@@ -266,6 +299,8 @@ struct App {
     opening: Option<Opening>,
     returning: Option<Returning>,
     importing: bool,
+    confirm_txt: Option<(PathBuf, u64)>,
+    import_progress: Option<u8>,
     import_novel: Option<String>,
     startup_import: Option<PathBuf>,
     startup_legacy: Option<PathBuf>,
@@ -321,10 +356,15 @@ impl Default for Companion {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReaderTools {
+    Create,
+    More,
+}
+
 enum CardAction {
     Open(String, egui::Rect),
-    Rename(String, String),
-    Status(String, ShelfStatus),
+    Manage(String, String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -356,9 +396,6 @@ fn book_card(
     card_h: f32,
     is_active: bool,
     chinese: bool,
-    rename_label: &str,
-    status_label: &str,
-    target_status: ShelfStatus,
     actions: &mut Vec<CardAction>,
 ) -> egui::Rect {
     let p = theme::palette(ui.visuals().dark_mode);
@@ -414,6 +451,8 @@ fn book_card(
                 ));
             }
             let (position_unit, total_unit) = match (chinese, book.format) {
+                (true, BookFormat::Txt) => ("节", "节"),
+                (false, BookFormat::Txt) => ("Part", "parts"),
                 (true, BookFormat::Cbz) => ("页", "页"),
                 (true, _) => ("章", "章"),
                 (false, BookFormat::Cbz) => ("Page", "pages"),
@@ -453,29 +492,30 @@ fn book_card(
                     }
                 }
             };
-            ui.label(RichText::new(progress_text).size(11.0).color(p.muted));
-            ui.horizontal(|ui| {
-                if ui
-                    .add(egui::Button::new(RichText::new(rename_label).size(12.0)).small())
-                    .clicked()
-                {
-                    actions.push(CardAction::Rename(book.id.clone(), book.title.clone()));
-                }
-                let color = if target_status == ShelfStatus::Removed {
-                    p.danger
-                } else {
-                    p.success
-                };
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(status_label).size(12.0).color(color))
-                            .small(),
-                    )
-                    .clicked()
-                {
-                    actions.push(CardAction::Status(book.id.clone(), target_status));
-                }
-            });
+            ui.allocate_ui_with_layout(
+                egui::vec2(card_w, 30.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 1.0;
+                    ui.spacing_mut().button_padding.x = 5.0;
+                    ui.add_sized(
+                        [card_w - 43.0, 26.0],
+                        egui::Label::new(RichText::new(progress_text).size(12.0).color(p.muted))
+                            .truncate(),
+                    );
+                    if ui
+                        .button("···")
+                        .on_hover_text(if chinese {
+                            "管理书籍"
+                        } else {
+                            "Manage book"
+                        })
+                        .clicked()
+                    {
+                        actions.push(CardAction::Manage(book.id.clone(), book.title.clone()));
+                    }
+                },
+            );
             cover.rect.intersect(ui.clip_rect())
         },
     )
@@ -538,7 +578,7 @@ impl App {
         reader.apply_layout(prefs.line_spacing, prefs.page_width);
         reader.set_page_style(prefs.page_style);
         let (font_size, paper) = reader.preferences();
-        let settings = settings::SettingsState::new(
+        let mut settings = settings::SettingsState::new(
             font_size,
             paper,
             prefs.nav_expanded,
@@ -547,6 +587,7 @@ impl App {
             prefs.line_spacing,
             prefs.page_width,
         );
+        settings.cli_enabled = prefs.cli_enabled;
         let model_pool = Arc::new(model_settings::SharedPool::default());
         Ok(Self {
             store,
@@ -559,18 +600,23 @@ impl App {
             nav_expanded: prefs.nav_expanded,
             reader_sidebar_open: prefs.contents,
             reader_settings_open: false,
-            reader_settings_anchor: egui::Rect::ZERO,
+            reader_tools: None,
+            shelf_filters: false,
             compact_shelf: prefs.compact,
             saved_preferences,
+            guide: ui::Guide::new(prefs.guide_done),
             view: View::Shelf,
             view_entered: f64::NEG_INFINITY,
             book_list: Vec::new(),
+            recent: None,
             has_more: false,
             list_pending: false,
             shelf_filter: Default::default(),
             shelf_query: String::new(),
             renaming: None,
             reader,
+            insights: insights::Insights::new(&options.data_dir),
+            adaptation: adaptation::Adaptation::new(&options.data_dir),
             storage_ready: false,
             comic,
             companion: Companion::default(),
@@ -598,6 +644,8 @@ impl App {
             opening: None,
             returning: None,
             importing: false,
+            confirm_txt: None,
+            import_progress: None,
             import_novel: None,
             startup_import: options.import,
             startup_legacy: options.legacy,
@@ -639,7 +687,20 @@ impl App {
         }
     }
 
+    fn recent_filter() -> ShelfFilter {
+        ShelfFilter {
+            sort: ShelfSort::LastRead,
+            ..Default::default()
+        }
+    }
+
     fn list(&mut self, offset: u32) {
+        if offset == 0 && self.shelf_filter == ShelfFilter::default() {
+            self.send(Command::ListShelf {
+                offset,
+                filter: Self::recent_filter(),
+            });
+        }
         if !self.list_pending || offset == 0 {
             self.list_pending = self.send(Command::ListShelf {
                 offset,
@@ -657,6 +718,80 @@ impl App {
                 }
                 Err(error) => self.say(error.to_string(), true),
             }
+        }
+    }
+
+    fn continue_txt(&mut self) {
+        if let Some((path, _)) = self.confirm_txt.take() {
+            self.importing = self.send(Command::ImportTxt { path });
+        }
+    }
+
+    fn confirm_large_txt(&mut self, root: &mut egui::Ui) {
+        let Some((path, bytes)) = &self.confirm_txt else {
+            return;
+        };
+        let mut proceed = false;
+        let mut cancel = false;
+        let p = theme::palette(self.night);
+        let heading = self.tr("导入超大文本", "Import a large text file");
+        let hint = self.tr(
+            "继续后，正文将分段压缩到本机书库。原文件会保留，阅读时只加载当前部分。",
+            "Velmira saves compressed sections locally and loads the current section when you read. Your original file is kept.",
+        );
+        let space = (root.available_height() * 0.18).min(120.0);
+        egui::ScrollArea::vertical()
+            .id_salt("import-review")
+            .show(root, |ui| {
+                ui.add_space(space);
+                ui.vertical_centered(|ui| {
+                    let width = ui.available_width().min(500.0);
+                    let layout = egui::Layout::top_down(egui::Align::Min);
+                    ui.allocate_ui_with_layout(egui::vec2(width, 0.0), layout, |ui| {
+                        ui.set_width(width);
+                        ui.label(
+                            RichText::new(
+                                self.tr("书库   /   导入书籍", "Library   /   Import book"),
+                            )
+                            .color(p.muted),
+                        );
+                        ui.add_space(18.0);
+                        ui.label(RichText::new(heading).strong().size(25.0).color(p.ink));
+                        ui.add_space(14.0);
+                        ui.strong(path.file_name().unwrap_or_default().to_string_lossy());
+                        ui.label(format!("{:.1} MiB", *bytes as f64 / 1_048_576.0));
+                        ui.add_space(10.0);
+                        ui.label(hint);
+                        ui.add_space(18.0);
+                        ui.horizontal(|ui| {
+                            let label = self.tr("继续导入", "Continue");
+                            proceed = ui
+                                .add_sized(
+                                    [146.0, 40.0],
+                                    egui::Button::new(
+                                        RichText::new(label).strong().color(p.on_accent),
+                                    )
+                                    .fill(p.accent),
+                                )
+                                .clicked();
+                            cancel = ui
+                                .add_sized(
+                                    [88.0, 40.0],
+                                    egui::Button::new(self.tr("取消", "Cancel")),
+                                )
+                                .clicked();
+                        });
+                    });
+                });
+            });
+        if proceed {
+            self.continue_txt();
+        } else if cancel
+            || root.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.confirm_txt = None;
+            self.importing = false;
+            self.import_novel = None;
         }
     }
 
@@ -697,46 +832,45 @@ impl App {
         }
     }
 
-    fn comic_picker(&mut self, ctx: &egui::Context) {
+    fn comic_picker(&mut self, ui: &mut egui::Ui) {
         if !self.companion.picker || !self.reader.is_open() {
             return;
         }
         let mut open = true;
         let mut selected = None;
         let mut more = false;
-        egui::Window::new(self.tr("选择并排漫画", "Choose companion comic"))
-            .id(egui::Id::new("companion-picker"))
-            .default_width(390.0)
-            .collapsible(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                if self.companion.books.is_empty() && !self.companion.listing {
-                    ui.label(self.tr(
-                        "书架还没有 CBZ 漫画。可用「导入书籍」添加。",
-                        "Import a CBZ comic to read it alongside the novel.",
-                    ));
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(330.0)
-                    .show(ui, |ui| {
-                        for book in &self.companion.books {
-                            let button = egui::Button::new(&book.title)
-                                .truncate()
-                                .min_size(egui::vec2(ui.available_width(), 34.0));
-                            if ui
-                                .add_enabled(self.companion.pending.is_none(), button)
-                                .clicked()
-                            {
-                                selected = Some(book.id.clone());
-                            }
+        ui.horizontal(|ui| {
+            ui.heading(self.tr("选择并排漫画", "Choose companion comic"));
+            open = !ui.button(self.tr("取消", "Cancel")).clicked();
+        });
+        ui.scope(|ui| {
+            if self.companion.books.is_empty() && !self.companion.listing {
+                ui.label(self.tr(
+                    "书架还没有 CBZ 漫画。可用「导入书籍」添加。",
+                    "Import a CBZ comic to read it alongside the novel.",
+                ));
+            }
+            egui::ScrollArea::vertical()
+                .max_height(330.0)
+                .show(ui, |ui| {
+                    for book in &self.companion.books {
+                        let button = egui::Button::new(&book.title)
+                            .truncate()
+                            .min_size(egui::vec2(ui.available_width(), 34.0));
+                        if ui
+                            .add_enabled(self.companion.pending.is_none(), button)
+                            .clicked()
+                        {
+                            selected = Some(book.id.clone());
                         }
-                    });
-                if self.companion.listing || self.companion.pending.is_some() {
-                    ui.spinner();
-                } else if self.companion.has_more {
-                    more = ui.button(self.tr("加载更多", "Load more")).clicked();
-                }
-            });
+                    }
+                });
+            if self.companion.listing || self.companion.pending.is_some() {
+                ui.spinner();
+            } else if self.companion.has_more {
+                more = ui.button(self.tr("加载更多", "Load more")).clicked();
+            }
+        });
         self.companion.picker = open;
         if !open {
             self.companion.pending = None;
@@ -805,7 +939,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
-                                (chapter as usize) < self.reader.toc().len(),
+                                (chapter as usize) < self.reader.chapter_count(),
                                 egui::Button::new(format!(
                                     "跳到原文第 {} 章",
                                     u64::from(chapter) + 1
@@ -890,12 +1024,12 @@ impl App {
         }
     }
 
-    fn show_selection_actions(&mut self, ctx: &egui::Context) {
+    fn show_selection_actions(&mut self, ui: &mut egui::Ui) {
         use selection_bar::Action;
         let Some(action) = self
             .reader
             .selection_anchor()
-            .and_then(|anchor| selection_bar::show(ctx, anchor, self.localized))
+            .and_then(|_| selection_bar::show(ui, self.localized))
         else {
             return;
         };
@@ -928,7 +1062,7 @@ impl App {
             }
             Action::Copy => {
                 if let Some(text) = self.reader.selected_text() {
-                    ctx.copy_text(text);
+                    ui.ctx().copy_text(text);
                     self.reader.clear_selection();
                 }
             }
@@ -955,7 +1089,13 @@ impl App {
     }
 
     fn events(&mut self, ctx: &egui::Context) {
-        self.automatic_manga.poll();
+        self.automatic_manga.poll(
+            ctx,
+            self.insights.authorized(),
+            self.adaptation.mode == Some(crate::adaptation::Mode::Manga),
+            self.insights.auto_voice() && self.insights.audio.busy(),
+        );
+        self.adaptation.poll(ctx, &mut self.insights);
         if self.storage_ready && !self.importing {
             if let Some(export) = self.automatic_manga.take_export() {
                 let path = export.file.to_path_buf();
@@ -968,8 +1108,12 @@ impl App {
         }
         if let Ok(result) = self.importer.receive.try_recv() {
             match result {
-                Ok(Some(ImportBook::Text(book))) => {
-                    self.importing = self.send(Command::InsertBook { book })
+                Ok(Some(ImportBook::Text { path, bytes })) => {
+                    if bytes >= LARGE_TXT_CONFIRM {
+                        self.confirm_txt = Some((path, bytes));
+                    } else {
+                        self.importing = self.send(Command::ImportTxt { path });
+                    }
                 }
                 Ok(Some(ImportBook::Epub(path))) => {
                     self.importing = self.send(Command::ImportEpub { path });
@@ -1076,6 +1220,9 @@ impl App {
                 books,
                 has_more,
             } => {
+                if offset == 0 && filter == Self::recent_filter() {
+                    self.recent = books.iter().find(|b| b.progress.is_some()).cloned();
+                }
                 if filter != self.shelf_filter {
                     return;
                 }
@@ -1109,7 +1256,9 @@ impl App {
                 bytes,
             } => self.covers.loaded(book_id, bytes),
             Event::CoverRead { .. } => {}
+            Event::ImportProgress(percent) => self.import_progress = Some(percent),
             Event::BookInserted { book, duplicate } => {
+                self.import_progress = None;
                 self.importing = false;
                 self.automatic_import = None;
                 self.say(
@@ -1133,7 +1282,13 @@ impl App {
                         self.open_companion(book.id);
                     }
                 } else {
-                    self.open(book.id, None);
+                    self.open(book.id.clone(), None);
+                    if book.format == BookFormat::Txt {
+                        if let Some(open) = self.opening.as_mut().filter(|o| o.book_id == book.id) {
+                            // There is no cover to animate from after an import.
+                            open.immediate = true;
+                        }
+                    }
                 }
             }
             Event::BookOpened {
@@ -1169,6 +1324,7 @@ impl App {
                     book_id: book.id.clone(),
                     chapter: chapter_index,
                 });
+                self.recent = Some(book.clone());
                 self.reader.open(book, toc, chapter_index, chapter);
                 self.load_inline_illustrations();
             }
@@ -1186,6 +1342,7 @@ impl App {
                 self.illustrations.close();
                 self.editing = None;
                 self.bench.mark("comic_opened", None);
+                self.recent = Some(book.clone());
                 self.comic.open(book, page);
             }
             Event::CompanionOpened {
@@ -1248,6 +1405,9 @@ impl App {
                     self.pending_progress.remove(&book_id);
                 }
                 if let Some(book) = self.book_list.iter_mut().find(|book| book.id == book_id) {
+                    book.progress = Some(loc);
+                }
+                if let Some(book) = self.recent.as_mut().filter(|book| book.id == book_id) {
                     book.progress = Some(loc);
                 }
             }
@@ -1330,6 +1490,7 @@ impl App {
                         }
                     }
                     "insert_book" => {
+                        self.import_progress = None;
                         self.importing = false;
                         self.automatic_import = None;
                         self.import_novel = None;
@@ -1386,88 +1547,50 @@ impl App {
             }
         });
         ui.add_space(8.0);
+        if !self.compact_shelf
+            && self.shelf_filter == ShelfFilter::default()
+            && !self.book_list.is_empty()
+            && ui.available_height() >= 415.0
+        {
+            if let Some(book) = &self.recent {
+                if let Some(loc) = book.progress {
+                    let response = ui::continue_reading(ui, p, book, loc, self.localized);
+                    if response.clicked() {
+                        self.open(book.id.clone(), Some(response.rect));
+                    }
+                    ui.add_space(8.0);
+                }
+            }
+        }
         let mut filter = self.shelf_filter.clone();
+        let shelf_width = ui.available_width();
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
                 &mut filter.status,
                 ShelfStatus::Active,
                 self.tr("书库", "Library"),
             );
-            let reading_options = [
-                (ReadingStatus::All, self.tr("全部进度", "All progress")),
-                (ReadingStatus::Unread, self.tr("未读", "Unread")),
-                (ReadingStatus::Reading, self.tr("阅读中", "In progress")),
-                (
-                    ReadingStatus::LastChapter,
-                    self.tr("读到末章", "At final chapter"),
-                ),
-            ];
-            egui::ComboBox::from_id_salt("shelf-reading")
-                .selected_text(
-                    reading_options
-                        .iter()
-                        .find(|(status, _)| *status == filter.reading)
-                        .map_or("", |(_, label)| *label),
-                )
-                .show_ui(ui, |ui| {
-                    for (status, label) in reading_options {
-                        ui.selectable_value(&mut filter.reading, status, label);
-                    }
-                });
-            let compact = self.tr("紧凑书架", "Compact shelf");
-            ui.checkbox(&mut self.compact_shelf, compact);
             ui.selectable_value(
                 &mut filter.status,
                 ShelfStatus::Removed,
                 self.tr("已移出", "Removed"),
             );
-            egui::ComboBox::from_id_salt("shelf-format")
-                .selected_text(
-                    filter
-                        .format
-                        .map(|f| f.as_str().to_ascii_uppercase())
-                        .unwrap_or_else(|| self.tr("所有格式", "All formats").into()),
-                )
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut filter.format,
-                        None,
-                        self.tr("所有格式", "All formats"),
-                    );
-                    for format in [
-                        BookFormat::Txt,
-                        BookFormat::Epub,
-                        BookFormat::Fb2,
-                        BookFormat::Cbz,
-                    ] {
-                        ui.selectable_value(
-                            &mut filter.format,
-                            Some(format),
-                            format.as_str().to_ascii_uppercase(),
-                        );
-                    }
-                });
-            let sort_options = [
-                (ShelfSort::Newest, self.tr("最近导入", "Recently imported")),
-                (ShelfSort::Title, self.tr("书名", "Title")),
-                (ShelfSort::LastRead, self.tr("最近阅读", "Recently read")),
-            ];
-            egui::ComboBox::from_id_salt("shelf-sort")
-                .selected_text(
-                    sort_options
-                        .iter()
-                        .find(|(sort, _)| *sort == filter.sort)
-                        .map_or("", |(_, label)| *label),
-                )
-                .show_ui(ui, |ui| {
-                    for (sort, label) in sort_options {
-                        ui.selectable_value(&mut filter.sort, sort, label);
-                    }
-                });
+            let changed = filter.format.is_some()
+                || filter.reading != ReadingStatus::All
+                || filter.sort != ShelfSort::Newest;
+            let caption = if changed {
+                self.tr("筛选中", "Filtered")
+            } else {
+                self.tr("筛选与排序", "Filters")
+            };
+            if ui.selectable_label(self.shelf_filters, caption).clicked() {
+                self.shelf_filters = !self.shelf_filters;
+                self.renaming = None;
+            }
             let placeholder = self.tr("搜索书名", "Search titles");
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.shelf_query)
-                    .desired_width(135.0)
+                    .desired_width((shelf_width - 348.0).clamp(104.0, 270.0))
                     .char_limit(120)
                     .hint_text(placeholder),
             );
@@ -1489,7 +1612,70 @@ impl App {
                 filter.query.clear();
             }
         });
+        if self.shelf_filters {
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .id_salt("inline-filter-row")
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(self.tr("阅读进度", "Progress")).color(p.muted));
+                        for (status, label) in [
+                            (ReadingStatus::All, self.tr("全部", "All")),
+                            (ReadingStatus::Unread, self.tr("未读", "Unread")),
+                            (ReadingStatus::Reading, self.tr("阅读中", "In progress")),
+                            (
+                                ReadingStatus::LastChapter,
+                                self.tr("读到末章", "At final chapter"),
+                            ),
+                        ] {
+                            ui.selectable_value(&mut filter.reading, status, label);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(self.tr("文件格式", "Format")).color(p.muted));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut filter.format, None, self.tr("全部", "All"));
+                            for format in [
+                                BookFormat::Txt,
+                                BookFormat::Epub,
+                                BookFormat::Fb2,
+                                BookFormat::Cbz,
+                            ] {
+                                ui.selectable_value(
+                                    &mut filter.format,
+                                    Some(format),
+                                    format.as_str().to_uppercase(),
+                                );
+                            }
+                        });
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(self.tr("排序", "Sort by")).color(p.muted));
+                        for (sort, label) in [
+                            (ShelfSort::Newest, self.tr("最近导入", "Recently imported")),
+                            (ShelfSort::Title, self.tr("书名", "Title")),
+                            (ShelfSort::LastRead, self.tr("最近阅读", "Recently read")),
+                        ] {
+                            ui.selectable_value(&mut filter.sort, sort, label);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let compact = self.tr("紧凑书架", "Compact shelf");
+                        ui.checkbox(&mut self.compact_shelf, compact);
+                        if ui
+                            .button(self.tr("恢复默认筛选", "Reset filters"))
+                            .clicked()
+                        {
+                            filter = ShelfFilter::default();
+                            self.shelf_query.clear();
+                            self.shelf_filters = false;
+                        }
+                    });
+                });
+        }
         if self.storage_ready && self.shelf_filter != filter {
+            self.renaming = None;
             self.shelf_filter = filter;
             self.book_list.clear();
             self.has_more = false;
@@ -1550,13 +1736,61 @@ impl App {
         {
             self.list(self.book_list.len() as u32);
         }
-        let rename_label = self.tr("改名", "Rename");
         let is_active = self.shelf_filter.status == ShelfStatus::Active;
-        let (target_status, status_label) = if is_active {
-            (ShelfStatus::Removed, self.tr("移出", "Remove"))
-        } else {
-            (ShelfStatus::Active, self.tr("恢复", "Restore"))
-        };
+        if let Some((book_id, mut title)) = self.renaming.take() {
+            let mut save = false;
+            let mut cancel =
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            let mut status = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(self.tr("管理书籍", "Manage book"));
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut title)
+                        .char_limit(200)
+                        .desired_width((ui.available_width() - 220.0).clamp(128.0, 350.0)),
+                );
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                save = ui
+                    .add_enabled(
+                        !title.trim().is_empty(),
+                        egui::Button::new(self.tr("保存书名", "Save title")),
+                    )
+                    .clicked()
+                    || (enter && !title.trim().is_empty());
+                cancel |= ui.button(self.tr("取消", "Cancel")).clicked();
+                ui.separator();
+                let label = if is_active {
+                    self.tr("移出书架", "Remove")
+                } else {
+                    self.tr("恢复", "Restore")
+                };
+                status = ui
+                    .button(RichText::new(label).color(if is_active {
+                        p.danger
+                    } else {
+                        p.success
+                    }))
+                    .clicked();
+            });
+            ui.add_space(8.0);
+            if status {
+                self.send(Command::SetBookStatus {
+                    book_id,
+                    status: if is_active {
+                        ShelfStatus::Removed
+                    } else {
+                        ShelfStatus::Active
+                    },
+                });
+            } else if !cancel && save {
+                self.send(Command::RenameBook {
+                    book_id,
+                    title: title.trim().to_owned(),
+                });
+            } else if !cancel {
+                self.renaming = Some((book_id, title));
+            }
+        }
         let chinese = self.localized;
         let mut actions: Vec<CardAction> = Vec::new();
         let (card_w, cover_h, card_h, gap) = if self.compact_shelf {
@@ -1564,7 +1798,9 @@ impl App {
         } else {
             (148.0, 222.0, 347.0, 19.0)
         };
-        let columns = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
+        let columns = (((ui.available_width().min(ui.clip_rect().width()) + gap) / (card_w + gap))
+            .floor() as usize)
+            .max(1);
         let rows = self.book_list.len().div_ceil(columns);
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
@@ -1594,9 +1830,6 @@ impl App {
                                                 card_h,
                                                 is_active,
                                                 chinese,
-                                                rename_label,
-                                                status_label,
-                                                target_status,
                                                 &mut actions,
                                             )
                                         })
@@ -1613,37 +1846,16 @@ impl App {
         for action in actions {
             match action {
                 CardAction::Open(id, rect) => self.open(id, Some(rect)),
-                CardAction::Rename(id, title) => self.renaming = Some((id, title)),
-                CardAction::Status(book_id, status) => {
-                    self.send(Command::SetBookStatus { book_id, status });
+                CardAction::Manage(id, title) => {
+                    self.shelf_filters = false;
+                    self.renaming = self
+                        .renaming
+                        .take()
+                        .filter(|(book, _)| *book == id)
+                        .is_none()
+                        .then_some((id, title));
+                    ui.ctx().request_repaint();
                 }
-            }
-        }
-        if let Some((book_id, mut title)) = self.renaming.take() {
-            let (mut open, mut save) = (true, false);
-            egui::Window::new(self.tr("修改书名", "Rename book"))
-                .collapsible(false)
-                .default_width(340.0)
-                .open(&mut open)
-                .show(ui.ctx(), |ui| {
-                    ui.add_space(4.0);
-                    let field = ui.add(
-                        egui::TextEdit::singleline(&mut title)
-                            .char_limit(200)
-                            .desired_width(300.0),
-                    );
-                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    ui.add_space(6.0);
-                    save = !title.trim().is_empty()
-                        && (enter || ui.button(self.tr("保存", "Save")).clicked());
-                });
-            if save {
-                self.send(Command::RenameBook {
-                    book_id,
-                    title: title.trim().to_owned(),
-                });
-            } else if open {
-                self.renaming = Some((book_id, title));
             }
         }
     }
@@ -1834,40 +2046,26 @@ impl App {
                     .hint_text(toc_hint)
                     .char_limit(120),
             );
-            let query = self.toc_filter.trim().to_lowercase();
-            let filtered: Vec<_> = if query.is_empty() {
-                Vec::new()
-            } else {
-                self.reader
-                    .toc()
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, title)| {
-                        title.to_lowercase().contains(&query).then_some(index)
-                    })
-                    .collect()
-            };
-            if !query.is_empty() && filtered.is_empty() {
+            let filtered = self.reader.matching_chapters(&self.toc_filter);
+            let length = filtered
+                .as_ref()
+                .map_or(self.reader.chapter_count(), Vec::len);
+            if length == 0 {
                 ui.label(self.tr("没有匹配章节", "No matching chapters"));
             }
-            let length = if query.is_empty() {
-                self.reader.toc().len()
-            } else {
-                filtered.len()
-            };
             ui.style_mut().interaction.tooltip_delay = 0.15;
             egui::ScrollArea::vertical()
                 .id_salt(("toc", self.toc_filter.as_str()))
                 .show_rows(ui, 32.0, length, |ui, rows| {
                     for row in rows {
-                        let index = if query.is_empty() { row } else { filtered[row] };
-                        let title = &self.reader.toc()[index];
+                        let index = filtered.as_ref().map_or(row, |indices| indices[row]);
+                        let title = self.reader.toc_title(index);
                         if ui
                             .add_sized(
                                 [ui.available_width(), 32.0],
                                 egui::Button::selectable(
                                     self.reader.chapter_index() == index as u32,
-                                    title,
+                                    title.as_ref(),
                                 )
                                 .truncate(),
                             )
@@ -1958,7 +2156,7 @@ impl App {
         animating || collapse
     }
 
-    fn annotation_editor(&mut self, ctx: &egui::Context) {
+    fn annotation_editor(&mut self, ui: &mut egui::Ui) {
         let Some(mut mark) = self.editing.take() else {
             return;
         };
@@ -1967,65 +2165,66 @@ impl App {
         };
         let (mut open, mut save, mut delete) = (true, false, false);
         use vm_store::AnnotationColor::*;
-        egui::Window::new(self.tr("批注", "Note"))
-            .collapsible(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let night = ui.visuals().dark_mode;
-                    let chip = |color: vm_store::AnnotationColor| match color {
-                        Yellow => {
-                            if night {
-                                Color32::from_rgb(226, 186, 80)
-                            } else {
-                                Color32::from_rgb(176, 132, 16)
-                            }
+        ui.horizontal(|ui| {
+            ui.heading(self.tr("批注", "Note"));
+            open = !ui.button(self.tr("取消", "Cancel")).clicked();
+        });
+        ui.scope(|ui| {
+            ui.horizontal(|ui| {
+                let night = ui.visuals().dark_mode;
+                let chip = |color: vm_store::AnnotationColor| match color {
+                    Yellow => {
+                        if night {
+                            Color32::from_rgb(226, 186, 80)
+                        } else {
+                            Color32::from_rgb(176, 132, 16)
                         }
-                        Green => {
-                            if night {
-                                Color32::from_rgb(139, 205, 164)
-                            } else {
-                                Color32::from_rgb(63, 127, 82)
-                            }
-                        }
-                        Blue => {
-                            if night {
-                                Color32::from_rgb(128, 186, 232)
-                            } else {
-                                Color32::from_rgb(51, 98, 140)
-                            }
-                        }
-                        Pink => {
-                            if night {
-                                Color32::from_rgb(235, 148, 184)
-                            } else {
-                                Color32::from_rgb(190, 80, 120)
-                            }
-                        }
-                    };
-                    for (color, title) in [
-                        (Yellow, self.tr("黄", "Yellow")),
-                        (Green, self.tr("绿", "Green")),
-                        (Blue, self.tr("蓝", "Blue")),
-                        (Pink, self.tr("粉", "Pink")),
-                    ] {
-                        ui.selectable_value(
-                            &mut mark.color,
-                            color,
-                            RichText::new(title).color(chip(color)),
-                        );
                     }
-                });
-                ui.add(
-                    egui::TextEdit::multiline(&mut mark.note)
-                        .desired_rows(4)
-                        .char_limit(3000),
-                );
-                ui.horizontal(|ui| {
-                    save = ui.button(self.tr("保存", "Save")).clicked();
-                    delete = mark.id.is_some() && ui.button(self.tr("删除", "Delete")).clicked();
-                });
+                    Green => {
+                        if night {
+                            Color32::from_rgb(139, 205, 164)
+                        } else {
+                            Color32::from_rgb(63, 127, 82)
+                        }
+                    }
+                    Blue => {
+                        if night {
+                            Color32::from_rgb(128, 186, 232)
+                        } else {
+                            Color32::from_rgb(51, 98, 140)
+                        }
+                    }
+                    Pink => {
+                        if night {
+                            Color32::from_rgb(235, 148, 184)
+                        } else {
+                            Color32::from_rgb(190, 80, 120)
+                        }
+                    }
+                };
+                for (color, title) in [
+                    (Yellow, self.tr("黄", "Yellow")),
+                    (Green, self.tr("绿", "Green")),
+                    (Blue, self.tr("蓝", "Blue")),
+                    (Pink, self.tr("粉", "Pink")),
+                ] {
+                    ui.selectable_value(
+                        &mut mark.color,
+                        color,
+                        RichText::new(title).color(chip(color)),
+                    );
+                }
             });
+            ui.add(
+                egui::TextEdit::multiline(&mut mark.note)
+                    .desired_rows(4)
+                    .char_limit(3000),
+            );
+            ui.horizontal(|ui| {
+                save = ui.button(self.tr("保存", "Save")).clicked();
+                delete = mark.id.is_some() && ui.button(self.tr("删除", "Delete")).clicked();
+            });
+        });
         let sent = if save {
             let note = (!mark.note.trim().is_empty()).then(|| mark.note.clone());
             let command = if let Some((id, expected_revision)) = mark.id.clone() {
@@ -2110,12 +2309,11 @@ impl App {
             .selected_text()
             .or_else(|| self.reader.comic_source())
         {
-            let chapter = self.reader.chapter_index();
-            let title = self.reader.toc().get(chapter as usize);
-            let label = match title {
-                Some(title) => format!("{} · {}", self.reader.book_title(), title),
-                None => self.reader.book_title().to_owned(),
-            };
+            let label = format!(
+                "{} · {}",
+                self.reader.book_title(),
+                self.reader.chapter_title()
+            );
             self.drama.offer_source(label, source);
         }
     }
@@ -2125,10 +2323,11 @@ impl App {
         self.generator.open = false;
         self.updates.open = false;
         self.analysis.close();
-        self.automatic_manga.visible = false;
+        self.adaptation.close(&mut self.insights);
         self.illustrations.close();
         self.companion.picker = false;
         self.reader_settings_open = false;
+        self.reader_tools = None;
     }
 
     fn open_reader_manga(&mut self) {
@@ -2148,7 +2347,7 @@ impl App {
             || self.generator.open
             || self.updates.open
             || self.analysis.is_open()
-            || self.automatic_manga.visible
+            || self.adaptation.mode.is_some()
             || self.illustrations.is_open()
             || self.companion.picker
     }
@@ -2210,6 +2409,13 @@ impl App {
             ui.ctx().request_repaint();
         }
         match action {
+            Some(settings::Action::Terminal) => {
+                if let Err(error) = terminal::launch(&self.data_dir) {
+                    self.say(error, true);
+                }
+            }
+            Some(settings::Action::Guide) => self.guide.restart(),
+            Some(settings::Action::ReadingCloud) => self.insights.open = true,
             Some(settings::Action::Pair) => match pairing_cli::invite(&self.data_dir) {
                 Ok(invite) => {
                     if let Err(error) = self
@@ -2292,76 +2498,70 @@ impl App {
         }
     }
 
-    /// The reader's floating settings panel, anchored under the toolbar icon.
-    fn show_reader_settings(&mut self, ctx: &egui::Context) {
-        let p = theme::palette(self.night);
-        let tokens = theme::Tokens::desktop();
-        let anchor = self.reader_settings_anchor;
-        let width = 332.0;
-        let screen = ctx.screen_rect();
-        let mut origin = egui::pos2(anchor.right() - width, anchor.bottom() + 10.0);
-        origin.x = origin.x.clamp(
-            screen.left() + 8.0,
-            (screen.right() - width - 8.0).max(screen.left() + 8.0),
-        );
-        origin.y = origin.y.clamp(screen.top() + 8.0, screen.bottom() - 8.0);
-        let mut close = false;
-        let mut action = None;
-        let area = egui::Area::new(egui::Id::new("reader-settings-popover"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(origin)
-            .interactable(true);
-        let response = area.show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(p.surface)
-                .stroke(egui::Stroke::new(1.0_f32, p.line))
-                .corner_radius(tokens.radius_lg)
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 10],
-                    blur: 28,
-                    spread: 0,
-                    color: Color32::from_black_alpha(tokens.shadow_alpha),
-                })
-                .inner_margin(egui::Margin::symmetric(16, 14))
-                .show(ui, |ui| {
-                    let mut font = self.settings.font_size;
-                    let mut paper = Some(self.global_theme.name().to_owned());
-                    action = reading_preferences::popover(
-                        ui,
-                        self.night,
-                        self.localized,
-                        &mut font,
-                        &mut paper,
-                        &mut self.settings.line_spacing,
-                        &mut self.settings.page_width,
-                    );
-                    self.settings.font_size = font;
-                });
-        });
-        if ctx.input(|input| input.pointer.any_pressed()) {
-            let inside = response.response.rect.contains(
-                ctx.input(|input| input.pointer.interact_pos())
-                    .unwrap_or(egui::pos2(f32::MIN, f32::MIN)),
-            );
-            if !inside
-                && !anchor.contains(
-                    ctx.input(|input| input.pointer.interact_pos())
-                        .unwrap_or(egui::pos2(f32::MIN, f32::MIN)),
-                )
-            {
-                close = true;
+    fn show_reader_settings(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading(self.tr("阅读设置", "Reading settings"));
+            if ui.button(self.tr("完成", "Done")).clicked() {
+                self.reader_settings_open = false;
             }
-        }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            close = true;
-        }
-        self.apply_reading_action(ctx, action);
-        if close {
-            self.reader_settings_open = false;
-            ctx.request_repaint();
+        });
+        let mut font = self.settings.font_size;
+        let mut paper = Some(self.global_theme.name().to_owned());
+        let action = reading_preferences::popover(
+            ui,
+            self.night,
+            self.localized,
+            &mut font,
+            &mut paper,
+            &mut self.settings.line_spacing,
+            &mut self.settings.page_width,
+        );
+        self.settings.font_size = font;
+        self.apply_reading_action(ui.ctx(), action);
+    }
+
+    fn settings_section(&mut self, section: ui::NavAction) {
+        self.close_overlays();
+        self.close_pages();
+        match section {
+            ui::NavAction::Models => self.open_model_settings(),
+            ui::NavAction::Preferences => self.preferences_open = true,
+            ui::NavAction::Plugins => self.plugins_open = true,
+            ui::NavAction::About => self.about_open = true,
+            ui::NavAction::Settings => {
+                self.settings.refresh_devices(&self.data_dir);
+                self.settings_open = true;
+            }
+            _ => unreachable!(),
         }
     }
 
+    fn settings_tabs(&mut self, ui: &mut egui::Ui, view: View) {
+        use ui::NavAction as N;
+        ui.horizontal_wrapped(|ui| {
+            for (tab, active, zh, en) in [
+                (
+                    N::Settings,
+                    View::Settings,
+                    "界面与同步",
+                    "Interface & sync",
+                ),
+                (N::Preferences, View::Preferences, "阅读", "Reading"),
+                (N::Models, View::Models, "模型与连接", "Models"),
+                (N::Plugins, View::Plugins, "插件", "Plugins"),
+                (N::About, View::About, "关于", "About"),
+            ] {
+                if ui
+                    .selectable_label(view == active, self.tr(zh, en))
+                    .clicked()
+                    && view != active
+                {
+                    self.settings_section(tab);
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+    }
     fn show_plugins(&mut self, ui: &mut egui::Ui) {
         match plugins::show(ui, &mut self.plugins, &self.data_dir, self.night) {
             Some(plugins::PluginAction::Import) => {
@@ -2442,11 +2642,9 @@ impl App {
             }
             View::Shelf | View::Novel | View::Comic => ui::NavAction::Library,
             View::Drama => ui::NavAction::Drama,
-            View::Models => ui::NavAction::Models,
-            View::Preferences => ui::NavAction::Preferences,
-            View::Settings => ui::NavAction::Settings,
-            View::Plugins => ui::NavAction::Plugins,
-            View::About => ui::NavAction::About,
+            View::Models | View::Preferences | View::Settings | View::Plugins | View::About => {
+                ui::NavAction::Settings
+            }
         };
         let mut selected = None;
         let mut toggle_nav = false;
@@ -2496,33 +2694,32 @@ impl App {
                 self.reading_ai.prepare(source, self.localized);
             }
             Some(ui::NavAction::Drama) => self.open_drama(false),
-            Some(ui::NavAction::Models) => {
-                if !self.models_open {
-                    self.open_model_settings();
+            Some(section) => self.settings_section(section),
+            None => {}
+        }
+    }
+
+    fn show_tool_pane(&mut self, ui: &mut egui::Ui) {
+        if self.insights.dialog_open() {
+            self.insights.show(ui, &mut self.reader);
+        } else if self.editing.is_some() {
+            self.annotation_editor(ui);
+        } else if self.reader_settings_open {
+            egui::ScrollArea::vertical()
+                .id_salt("reader-settings")
+                .show(ui, |ui| self.show_reader_settings(ui));
+        } else if self.companion.picker {
+            self.comic_picker(ui);
+        } else if self.analysis.is_open() {
+            if let Some((book, loc)) = self.analysis.show(ui, || self.reading_ai.text_service()) {
+                if self.reader.book_id() == Some(book.as_str()) {
+                    self.jump(loc);
                 }
             }
-            Some(ui::NavAction::Preferences) => {
-                self.close_overlays();
-                self.close_pages();
-                self.preferences_open = true;
+        } else if let Some(request) = self.illustrations.show(ui) {
+            if !self.send(request) {
+                self.illustrations.fail("书库暂忙，请重试。".into());
             }
-            Some(ui::NavAction::Settings) => {
-                self.close_overlays();
-                self.close_pages();
-                self.settings.refresh_devices(&self.data_dir);
-                self.settings_open = true;
-            }
-            Some(ui::NavAction::Plugins) => {
-                self.close_overlays();
-                self.close_pages();
-                self.plugins_open = true;
-            }
-            Some(ui::NavAction::About) => {
-                self.close_overlays();
-                self.close_pages();
-                self.about_open = true;
-            }
-            None => {}
         }
     }
 
@@ -2547,7 +2744,30 @@ impl App {
         let p = theme::palette(self.night);
         let mut import_request = None;
         let mut open_models = false;
-        if view == View::Novel && self.generator.open {
+        let tools = self.insights.dialog_open()
+            || (view == View::Novel
+                && (self.reader_settings_open
+                    || self.editing.is_some()
+                    || self.companion.picker
+                    || self.analysis.is_open()
+                    || self.illustrations.is_open()));
+        if tools {
+            let frame = egui::Frame::new()
+                .fill(p.surface)
+                .inner_margin(egui::Margin::symmetric(18, 16));
+            if root.available_width() < 840.0 {
+                egui::CentralPanel::default()
+                    .frame(frame)
+                    .show_inside(root, |ui| self.show_tool_pane(ui));
+                return;
+            }
+            let width = (root.available_width() * 0.4).clamp(380.0, 480.0);
+            egui::SidePanel::right("reader-tool-pane")
+                .exact_width(width)
+                .resizable(false)
+                .frame(frame)
+                .show_inside(root, |ui| self.show_tool_pane(ui));
+        } else if view == View::Novel && self.generator.open {
             egui::SidePanel::right("manga-project-dock")
                 .width_range(420.0..=680.0)
                 .default_width(560.0)
@@ -2571,11 +2791,12 @@ impl App {
                 )
                 .show_inside(root, |ui| self.reading_ai.show(ui));
             open_models = self.reading_ai.take_model_settings_request();
-        } else if self.automatic_manga.visible {
+        } else if let Some(mode) = self.adaptation.mode.filter(|_| view == View::Novel) {
             let mut style = self.automatic_style.clone();
+            let width = root.available_width();
             egui::SidePanel::right("automatic-manga-dock")
-                .width_range(420.0..=620.0)
-                .default_width(500.0)
+                .width_range((width * 0.40).min(330.0)..=(width * 0.58).max(220.0))
+                .default_width(width * 0.49)
                 .frame(
                     egui::Frame::new()
                         .fill(p.surface)
@@ -2583,18 +2804,51 @@ impl App {
                 )
                 .show_inside(root, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("自动漫画项目").strong().size(18.0));
+                        ui.label(egui::RichText::new(mode.title()).strong().size(18.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("关闭").clicked() {
-                                self.automatic_manga.visible = false;
+                                self.adaptation.close(&mut self.insights);
                             }
                         });
                     });
-                    ui.label("画风");
-                    ui.add(egui::TextEdit::singleline(&mut style).char_limit(400));
-                    self.automatic_manga
-                        .show(ui, vm_ai::manga::Layout::Automatic, &style, || {
-                            self.reading_ai.text_service()
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("adaptation-preview")
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if mode == adaptation::Mode::Manga {
+                                self.automatic_manga.preview(ui, &mut self.insights);
+                                ui.label("画风");
+                                ui.add(egui::TextEdit::singleline(&mut style).char_limit(400));
+                                self.automatic_manga.show(
+                                    ui,
+                                    vm_ai::manga::Layout::Automatic,
+                                    &style,
+                                    self.insights.auto_voice(),
+                                    || {
+                                        if !self.insights.authorized() {
+                                            self.insights.request_consent();
+                                            return Err("开启后可开始生成。".into());
+                                        }
+                                        self.reading_ai.text_service()
+                                    },
+                                );
+                            } else {
+                                self.adaptation.show(
+                                    ui,
+                                    &mut self.insights,
+                                    || self.reader.scene_source(),
+                                    || self.reading_ai.text_service(),
+                                );
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("配音与角色").clicked() {
+                                    self.insights.open = true;
+                                }
+                                if ui.button("模型与连接").clicked() {
+                                    open_models = true;
+                                }
+                            });
                         });
                 });
             self.automatic_style = style;
@@ -2604,7 +2858,7 @@ impl App {
         let mut generate_comic = false;
         let mut open_drama = false;
         let mut open_reading_ai = false;
-        let mut open_auto = false;
+        let mut open_auto = None;
         let mut open_companion = false;
         let mut open_analysis = false;
         let mut show_illustrations = false;
@@ -2633,26 +2887,22 @@ impl App {
                     | View::About
             ) {
                 ui.horizontal(|ui| {
-                    let label = if view == View::Models {
-                        "返回"
-                    } else {
+                    let label = if view == View::Drama {
                         self.tr("返回书架", "Library")
+                    } else {
+                        self.tr("返回", "Back")
                     };
                     if ui.button(label).clicked() {
                         back = true;
                     }
                     ui.separator();
-                    let title = match view {
-                        View::Drama => "创作工作室",
-                        View::Models => "设置",
-                        View::Preferences => "阅读设置",
-                        View::Settings => "离线与同步",
-                        View::Plugins => "插件",
-                        View::About => "关于",
-                        _ => unreachable!(),
+                    let title = if view == View::Drama {
+                        self.tr("创作工作室", "Studio")
+                    } else {
+                        self.tr("设置", "Settings")
                     };
                     ui.label(RichText::new(title).strong().color(p.ink));
-                    if matches!(view, View::Drama | View::Models) {
+                    {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let label = if self.night {
                                 "日间模式"
@@ -2663,10 +2913,12 @@ impl App {
                         });
                     }
                 });
+                if view != View::Drama {
+                    ui.add_space(6.0);
+                    self.settings_tabs(ui, view);
+                }
             } else if view == View::Novel {
-                // Immersive reader bar: title and position on the left, the four
-                // reading controls on the right. Everything else moves into the
-                // overflow menu so the page keeps the whole window.
+                // Bound long book titles so the reader controls stay reachable.
                 let mut bookmark = false;
                 let mut open_search = false;
                 ui.horizontal(|ui| {
@@ -2683,132 +2935,239 @@ impl App {
                         back = true;
                     }
                     ui.add_space(4.0);
+                    let width = ui.available_width();
+                    let wide = width > 655.0;
                     let title = self.reader.book_title().to_owned();
-                    ui.add(
-                        egui::Label::new(RichText::new(title).size(16.0).strong().color(p.ink))
-                            .truncate(),
-                    );
-                    let chapter = self.reader.chapter_title().to_owned();
                     let (page, pages) = self.reader.page_position();
-                    let caption = if self.localized {
-                        format!(
-                            "第 {} 章 · {}  {} / {}",
-                            self.reader.chapter_index() + 1,
-                            chapter,
-                            page,
-                            pages.max(1)
-                        )
+                    let chapter = self.reader.chapter_title();
+                    let label = if wide {
+                        format!("{}    ·    {} / {}", chapter, page, pages.max(1))
                     } else {
-                        format!(
-                            "Chapter {} · {}  {} / {}",
-                            self.reader.chapter_index() + 1,
-                            chapter,
-                            page,
-                            pages.max(1)
-                        )
+                        format!("{} / {}", page, pages.max(1))
                     };
-                    ui.add(
-                        egui::Label::new(RichText::new(caption).size(13.0).color(p.muted))
-                            .truncate(),
+                    let left = (width
+                        - if wide {
+                            455.0
+                        } else if width < 340.0 {
+                            92.0
+                        } else if width < 480.0 || self.adaptation.mode.is_some() {
+                            232.0
+                        } else {
+                            330.0
+                        })
+                    .max(36.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left, 40.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(left);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&title).size(15.0).strong().color(p.ink),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&title);
+                            ui.add(
+                                egui::Label::new(RichText::new(&label).size(12.0).color(p.muted))
+                                    .truncate(),
+                            )
+                            .on_hover_text(chapter);
+                        },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        let settings_button = icons::button(
-                            ui,
-                            icons::Icon::Sliders,
-                            if self.reader_settings_open {
-                                p.accent
+                        if width >= 340.0 {
+                            let settings_button = icons::button(
+                                ui,
+                                icons::Icon::Sliders,
+                                if self.reader_settings_open {
+                                    p.accent
+                                } else {
+                                    p.muted
+                                },
+                                18.0,
+                                self.tr("阅读设置", "Reading settings"),
+                            );
+                            if settings_button.clicked() {
+                                self.reader_settings_open = !self.reader_settings_open;
+                            }
+                            if icons::button(
+                                ui,
+                                icons::Icon::Bookmark,
+                                p.muted,
+                                18.0,
+                                self.tr("标记当前位置", "Bookmark this position"),
+                            )
+                            .clicked()
+                            {
+                                bookmark = true;
+                            }
+                            if icons::button(
+                                ui,
+                                icons::Icon::Search,
+                                p.muted,
+                                18.0,
+                                self.tr("搜索本书", "Search this book"),
+                            )
+                            .clicked()
+                            {
+                                open_search = true;
+                            }
+                            let contents_tip = if self.reader_sidebar_open {
+                                self.tr("收起目录", "Hide contents")
                             } else {
-                                p.muted
-                            },
-                            18.0,
-                            self.tr("阅读设置", "Reading settings"),
-                        );
-                        self.reader_settings_anchor = settings_button.rect;
-                        if settings_button.clicked() {
-                            self.reader_settings_open = !self.reader_settings_open;
+                                self.tr("展开目录", "Show contents")
+                            };
+                            if icons::button(
+                                ui,
+                                icons::Icon::Contents,
+                                if self.reader_sidebar_open {
+                                    p.accent
+                                } else {
+                                    p.muted
+                                },
+                                18.0,
+                                contents_tip,
+                            )
+                            .clicked()
+                                && contents_available
+                            {
+                                toggle_sidebar = true;
+                            }
                         }
-                        if icons::button(
-                            ui,
-                            icons::Icon::Bookmark,
-                            p.muted,
-                            18.0,
-                            self.tr("标记当前位置", "Bookmark this position"),
-                        )
-                        .clicked()
+                        if wide {
+                            if self.insights.audio.busy() {
+                                if ui.button(self.tr("停止朗读", "Stop")).clicked() {
+                                    self.insights.audio.stop();
+                                }
+                            } else if ui.button(self.tr("人物与朗读", "Cards & voice")).clicked()
+                            {
+                                self.insights.open = true;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.reader_tools == Some(ReaderTools::Create),
+                                    self.tr("自动创作", "Create"),
+                                )
+                                .clicked()
+                            {
+                                self.reader_tools = (self.reader_tools
+                                    != Some(ReaderTools::Create))
+                                .then_some(ReaderTools::Create);
+                            }
+                        }
+                        if ui
+                            .selectable_label(
+                                self.reader_tools == Some(ReaderTools::More),
+                                self.tr("更多", "More"),
+                            )
+                            .clicked()
                         {
-                            bookmark = true;
+                            self.reader_tools = (self.reader_tools != Some(ReaderTools::More))
+                                .then_some(ReaderTools::More);
                         }
-                        if icons::button(
-                            ui,
-                            icons::Icon::Search,
-                            p.muted,
-                            18.0,
-                            self.tr("搜索本书", "Search this book"),
-                        )
-                        .clicked()
+                        if width >= 480.0
+                            && self.adaptation.mode.is_none()
+                            && self.overlay_open()
+                            && ui.button(self.tr("收起全部", "Close all")).clicked()
                         {
-                            open_search = true;
+                            close_all = true;
                         }
-                        let contents_tip = if self.reader_sidebar_open {
-                            self.tr("收起目录", "Hide contents")
+                    });
+                });
+                if let Some(tools) = self.reader_tools {
+                    ui.separator();
+                    let width = ui.available_width() - 48.0;
+                    let wide = width > 655.0;
+                    ui.horizontal_wrapped(|ui| {
+                        if tools == ReaderTools::Create {
+                            for mode in [
+                                adaptation::Mode::Manga,
+                                adaptation::Mode::Short,
+                                adaptation::Mode::Motion,
+                            ] {
+                                if ui.button(mode.title()).clicked() {
+                                    open_auto = Some(mode);
+                                    self.reader_tools = None;
+                                }
+                            }
                         } else {
-                            self.tr("展开目录", "Show contents")
-                        };
-                        if icons::button(
-                            ui,
-                            icons::Icon::Contents,
-                            if self.reader_sidebar_open {
-                                p.accent
-                            } else {
-                                p.muted
-                            },
-                            18.0,
-                            contents_tip,
-                        )
-                        .clicked()
-                            && contents_available
-                        {
-                            toggle_sidebar = true;
-                        }
-                        ui.menu_button(self.tr("更多", "More"), |ui| {
+                            if width < 340.0 {
+                                if ui.button(self.tr("阅读设置", "Reading settings")).clicked()
+                                {
+                                    self.reader_settings_open = true;
+                                    self.reader_tools = None;
+                                }
+                                if ui.button(self.tr("添加书签", "Add bookmark")).clicked() {
+                                    bookmark = true;
+                                    self.reader_tools = None;
+                                }
+                                if ui.button(self.tr("搜索本书", "Search book")).clicked() {
+                                    open_search = true;
+                                    self.reader_tools = None;
+                                }
+                                if ui.button(self.tr("目录", "Contents")).clicked() {
+                                    toggle_sidebar = true;
+                                    self.reader_tools = None;
+                                }
+                                ui.separator();
+                            }
                             if ui.button(self.tr("导入书籍", "Import book")).clicked() {
                                 self.start_import(ImportRequest::Pick);
-                                ui.close();
+                                self.reader_tools = None;
                             }
                             if ui.button(self.tr("阅读 AI", "Reading AI")).clicked() {
                                 open_reading_ai = true;
-                                ui.close();
+                                self.reader_tools = None;
                             }
                             if ui
                                 .add_enabled(self.reader.ready(), egui::Button::new("漫画项目"))
                                 .clicked()
                             {
                                 generate_comic = true;
-                                ui.close();
+                                self.reader_tools = None;
                             }
-                            if ui.button("自动漫画项目").clicked() {
-                                open_auto = true;
-                                ui.close();
+                            if !wide {
+                                if self.insights.audio.busy() && ui.button("停止朗读").clicked()
+                                {
+                                    self.insights.audio.stop();
+                                    self.reader_tools = None;
+                                }
+                                if ui.button("人物、地点与朗读").clicked() {
+                                    self.insights.open = true;
+                                    self.reader_tools = None;
+                                }
+                                for mode in [
+                                    adaptation::Mode::Manga,
+                                    adaptation::Mode::Short,
+                                    adaptation::Mode::Motion,
+                                ] {
+                                    if ui.button(mode.title()).clicked() {
+                                        open_auto = Some(mode);
+                                        self.reader_tools = None;
+                                    }
+                                }
                             }
-                            if ui.button("小说转漫剧").clicked() {
+                            if ui.button("漫剧编辑与导出").clicked() {
                                 open_drama = true;
-                                ui.close();
+                                self.reader_tools = None;
                             }
                             if ui
                                 .button(self.tr("并排阅读", "Read side by side"))
                                 .clicked()
                             {
                                 open_companion = true;
-                                ui.close();
+                                self.reader_tools = None;
                             }
                             if ui.button(self.tr("章节分析", "Analyze chapter")).clicked() {
                                 open_analysis = true;
-                                ui.close();
+                                self.reader_tools = None;
                             }
                             if self.reader.is_epub() && ui.button("插图").clicked() {
                                 show_illustrations = true;
-                                ui.close();
+                                self.reader_tools = None;
                             }
                             let theme_label = if self.night {
                                 self.tr("日间模式", "Day mode")
@@ -2817,16 +3176,14 @@ impl App {
                             };
                             if ui.button(theme_label).clicked() {
                                 toggle_theme = true;
-                                ui.close();
+                                self.reader_tools = None;
                             }
-                        });
-                        if self.overlay_open()
-                            && ui.button(self.tr("收起全部", "Close all")).clicked()
-                        {
-                            close_all = true;
                         }
                     });
-                });
+                }
+                if self.reader.selection_anchor().is_some() && self.editing.is_none() {
+                    self.show_selection_actions(ui);
+                }
                 if bookmark {
                     if let (Some(book_id), Some(loc)) = (self.reader.book_id(), self.reader.loc()) {
                         self.send(Command::AddBookmark {
@@ -2861,10 +3218,12 @@ impl App {
                     }
                     ui.separator();
                     let enabled = self.storage_ready && !self.importing;
-                    let label = if self.importing {
-                        self.tr("正在导入…", "Importing…")
+                    let label = if let Some(percent) = self.import_progress {
+                        format!("{} {percent}%", self.tr("导入中", "Importing"))
+                    } else if self.importing {
+                        self.tr("正在导入…", "Importing…").to_owned()
                     } else {
-                        self.tr("导入书籍", "Import book")
+                        self.tr("导入书籍", "Import book").to_owned()
                     };
                     let button = if enabled {
                         egui::Button::new(RichText::new(label).strong().color(p.on_accent))
@@ -2879,34 +3238,8 @@ impl App {
                     if !wide_nav && view == View::Shelf && ui.button("小说转漫剧").clicked() {
                         open_drama = true;
                     }
-                    if !wide_nav {
-                        ui.menu_button(self.tr("设置", "Settings"), |ui| {
-                            if ui.button("模型与连接").clicked() {
-                                open_models = true;
-                                ui.close();
-                            }
-                            if ui.button(self.tr("阅读设置", "Reading settings")).clicked() {
-                                self.close_overlays();
-                                self.close_pages();
-                                self.preferences_open = true;
-                            }
-                            if ui.button(self.tr("离线与同步", "Offline & sync")).clicked() {
-                                self.close_overlays();
-                                self.close_pages();
-                                self.settings.refresh_devices(&self.data_dir);
-                                self.settings_open = true;
-                            }
-                            if ui.button(self.tr("插件", "Plugins")).clicked() {
-                                self.close_overlays();
-                                self.close_pages();
-                                self.plugins_open = true;
-                            }
-                            if ui.button(self.tr("关于", "About")).clicked() {
-                                self.close_overlays();
-                                self.close_pages();
-                                self.about_open = true;
-                            }
-                        });
+                    if !wide_nav && ui.button(self.tr("设置", "Settings")).clicked() {
+                        self.settings_section(ui::NavAction::Settings);
                     }
                     if self.overlay_open() && ui.button(self.tr("收起全部", "Close all")).clicked()
                     {
@@ -2964,18 +3297,21 @@ impl App {
                 self.reading_ai.prepare(source, self.localized);
             }
         }
-        if open_auto {
+        if let Some(mode) = open_auto {
             self.close_overlays();
             if let Some(book) = self.reader.book_id() {
                 let index = self.reader.chapter_index();
-                if self.automatic_manga.open(
-                    &ctx,
-                    book,
-                    self.reader.book_title(),
-                    index,
-                    self.reader.toc().len() as u32,
-                ) {
-                    self.automatic_manga.visible = true;
+                if mode != adaptation::Mode::Manga
+                    || self.automatic_manga.open(
+                        &ctx,
+                        book,
+                        self.reader.book_title(),
+                        index,
+                        self.reader.chapter_count() as u32,
+                    )
+                {
+                    self.adaptation.open(mode, book);
+                    self.reader_sidebar_open = false;
                 } else {
                     self.say("另一个自动漫画项目仍在运行。".into(), true);
                 }
@@ -2990,11 +3326,7 @@ impl App {
             self.close_overlays();
             let index = self.reader.chapter_index();
             if let Some(book) = self.reader.book_id() {
-                let title = self
-                    .reader
-                    .toc()
-                    .get(index as usize)
-                    .map_or("", String::as_str);
+                let title = self.reader.chapter_title();
                 self.analysis.prepare(
                     book,
                     self.reader.loc().unwrap_or(Loc {
@@ -3047,13 +3379,17 @@ impl App {
                 || self.generator.open
                 || self.updates.open
                 || self.illustrations.is_open()
-                || self.automatic_manga.visible;
+                || self.insights.dialog_open();
             let dialog_open = dialog_open
                 || self.reading_ai.is_open()
                 || self.companion.picker
                 || self.analysis.is_open()
                 || self.reader_settings_open;
-            let novel_right = self.show_comic_pane(root, dialog_open);
+            let novel_right = if self.adaptation.mode.is_some() || tools {
+                None
+            } else {
+                self.show_comic_pane(root, dialog_open)
+            };
             let mut novel_ui;
             let root = if let Some(right) = novel_right {
                 let mut bounds = root.available_rect_before_wrap();
@@ -3068,7 +3404,7 @@ impl App {
             } else {
                 root
             };
-            let reader_keys = !self.companion.keyboard_focus;
+            let reader_keys = self.adaptation.mode.is_some() || !self.companion.keyboard_focus;
             if reader_keys
                 && !dialog_open
                 && !egui::Popup::is_any_open(&ctx)
@@ -3099,7 +3435,7 @@ impl App {
                     }
                 }
             }
-            let resizing = if novel_right.is_none() || root.available_width() >= 560.0 {
+            let resizing = if !tools && (novel_right.is_none() || root.available_width() >= 560.0) {
                 self.reader_sidebar(root)
             } else {
                 false
@@ -3159,9 +3495,6 @@ impl App {
                     }
                 }
             }
-            if !dialog_open {
-                self.show_selection_actions(&ctx);
-            }
         } else {
             let shelf_frame = egui::Frame::new()
                 .fill(p.bg)
@@ -3178,10 +3511,15 @@ impl App {
         if back {
             if view == View::Models {
                 self.models_open = false;
-                ctx.request_repaint();
+            } else if matches!(
+                view,
+                View::Preferences | View::Settings | View::Plugins | View::About
+            ) {
+                self.close_pages();
             } else {
                 self.return_to_shelf(&ctx);
             }
+            ctx.request_repaint();
         }
     }
     fn draw(&mut self, ctx: &egui::Context) {
@@ -3204,6 +3542,13 @@ impl App {
             }
         }
         self.events(ctx);
+        self.analysis.poll();
+        self.insights.poll(
+            ctx,
+            &mut self.reader,
+            self.adaptation.mode.is_some(),
+            || self.reading_ai.text_service(),
+        );
         let pairing_result = self
             .pairing_invite
             .as_ref()
@@ -3243,6 +3588,8 @@ impl App {
             ctx,
             preferences::Preferences {
                 night: self.night,
+                guide_done: self.guide.done(),
+                cli_enabled: self.settings.cli_enabled,
                 contents: self.reader_sidebar_open,
                 compact: self.compact_shelf,
                 nav_expanded: self.nav_expanded,
@@ -3278,6 +3625,65 @@ impl App {
         }) {
             self.start_import(ImportRequest::File(path));
         }
+        if self.confirm_txt.is_some()
+            || self.ui_preview
+            || (!self.guide.done()
+                && !self.importing
+                && self.opening.is_none()
+                && (self.settings_open
+                    || (!self.reader.is_open() && self.comic.book_id().is_none())))
+        {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::palette(self.night).bg)
+                        .inner_margin(egui::Margin::symmetric(22, 16)),
+                )
+                .show(ctx, |ui| {
+                    if self.confirm_txt.is_some() {
+                        self.confirm_large_txt(ui);
+                    } else if self.ui_preview {
+                        if ui.button(self.tr("返回", "Back")).clicked() {
+                            self.ui_preview = false;
+                        }
+                        egui::ScrollArea::vertical()
+                            .show(ui, |ui| ui::validation_page(ui, self.night));
+                    } else {
+                        self.guide.show(ui, self.localized);
+                    }
+                });
+            return;
+        }
+        if !self.insights.dialog_open()
+            && (self.reader_tools.is_some()
+                || self.editing.is_some()
+                || self.reader_settings_open
+                || self.companion.picker
+                || self.analysis.is_open()
+                || self.illustrations.is_open()
+                || self.renaming.is_some()
+                || self.shelf_filters)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            if self.reader_tools.is_some() {
+                self.reader_tools = None;
+            } else if self.editing.is_some() {
+                self.editing = None;
+            } else if self.reader_settings_open {
+                self.reader_settings_open = false;
+            } else if self.companion.picker {
+                self.companion.picker = false;
+                self.companion.pending = None;
+            } else if self.analysis.is_open() {
+                self.analysis.close();
+            } else if self.illustrations.is_open() {
+                self.illustrations.close();
+            } else if self.renaming.is_some() {
+                self.renaming = None;
+            } else if self.shelf_filters {
+                self.shelf_filters = false;
+            }
+        }
         let mut view = if self.models_open {
             View::Models
         } else if self.drama.open {
@@ -3297,6 +3703,11 @@ impl App {
         } else {
             View::Shelf
         };
+        if self.insights.dialog_open()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.insights.dismiss_dialog();
+        }
         if self.opening.is_some()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -3412,31 +3823,9 @@ impl App {
             }
         }
         self.updates.show(ctx);
-        if view == View::Novel && self.reader_settings_open && !preparing && !returning {
-            self.show_reader_settings(ctx);
-        } else if self.reader_settings_open {
-            self.reader_settings_open = false;
-        }
-        self.annotation_editor(ctx);
-        self.comic_picker(ctx);
-        if self.ui_preview {
-            egui::Window::new("UI 验证页 · F12")
-                .default_width(620.0)
-                .show(ctx, |ui| ui::validation_page(ui, self.night));
-        }
-        if let Some((book, loc)) = self.analysis.show(ctx, || self.reading_ai.text_service()) {
-            if self.reader.book_id() == Some(book.as_str()) {
-                self.jump(loc);
-            }
-        }
         if let Some(request) = self.reader.inline_image_request() {
             if !self.send(request) {
                 self.reader.inline_image_failed();
-            }
-        }
-        if let Some(request) = self.illustrations.show(ctx) {
-            if !self.send(request) {
-                self.illustrations.fail("书库暂忙，请重试。".into());
             }
         }
     }
@@ -3448,9 +3837,102 @@ impl eframe::App for App {
     }
 }
 
+#[cfg(all(windows, test))]
+mod native_bench;
+
 #[cfg(test)]
 mod opening_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "set VELMIRA_LARGE_TXT to a large text; uses an isolated desktop library"]
+    fn large_txt_desktop_import_and_layout() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let mut app = App::new(
+            ctx.clone(),
+            start,
+            Options {
+                data_dir: dir.path().to_path_buf(),
+                import: Some(PathBuf::from(
+                    std::env::var_os("VELMIRA_LARGE_TXT").unwrap(),
+                )),
+                legacy: None,
+                bench: None,
+                pairing: None,
+                agent: None,
+                cli: false,
+            },
+        )
+        .unwrap();
+        let mut confirmed = false;
+        let mut progress = 0;
+        while start.elapsed() < Duration::from_secs(300) {
+            app.events(&ctx);
+            if app.confirm_txt.is_some() {
+                assert!(!confirmed && app.book_list.is_empty());
+                confirmed = true;
+                app.continue_txt();
+            }
+            if let Some(percent) = app.import_progress {
+                assert!(confirmed && percent >= progress);
+                progress = percent;
+            }
+            if app.reader.is_open() {
+                break;
+            }
+            if let Some((notice, true)) = &app.notice {
+                panic!("{notice}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(confirmed && progress > 0 && !app.importing);
+        let count = app.reader.chapter_count();
+        assert!(count > 1);
+        let book = app.reader.book_id().unwrap().to_owned();
+        eprintln!("open_ms={} chapters={count}", start.elapsed().as_millis());
+        for index in [0, count / 2, count - 1, 0] {
+            app.jump(Loc {
+                chapter: index as u32,
+                ..Default::default()
+            });
+            let time = Instant::now();
+            loop {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1280.0, 860.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| app.draw(ctx),
+                );
+                if app.reader.chapter_index() == index as u32
+                    && app.reader.ready()
+                    && app.reader.page_position().1 > 0
+                    && app.opening.is_none()
+                {
+                    break;
+                }
+                assert!(
+                    time.elapsed() < Duration::from_secs(30),
+                    "reader failed at {index}"
+                );
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            assert!(app.reader.current_paragraph().is_some());
+            assert!(app.reader.page_position().1 > 0);
+            assert!(app.reader.book_id() == Some(&book));
+            eprintln!(
+                "layout_index={index} pages={} elapsed_ms={} working_bytes={:?}",
+                app.reader.page_position().1,
+                time.elapsed().as_millis(),
+                memory::read()
+            );
+        }
+    }
 
     #[test]
     fn startup_import_opens_an_fb2_from_the_filtered_shelf() {
@@ -3476,6 +3958,7 @@ mod opening_tests {
                 bench: None,
                 pairing: None,
                 agent: None,
+                cli: false,
             },
         )
         .unwrap();
@@ -3523,6 +4006,7 @@ mod opening_tests {
                 bench: None,
                 pairing: None,
                 agent: None,
+                cli: false,
             },
         )
         .unwrap();
@@ -3546,6 +4030,7 @@ mod opening_tests {
                 bench: None,
                 pairing: None,
                 agent: None,
+                cli: false,
             },
         )
         .unwrap();
@@ -3585,11 +4070,13 @@ mod opening_tests {
                 bench: None,
                 pairing: None,
                 agent: None,
+                cli: false,
             },
         )
         .unwrap();
         // Disable the automatic network update in this headless test.
         app.updates = updates::Updates::new(Instant::now(), false);
+        app.guide = ui::Guide::new(true);
         app.nav_expanded = true;
         app.reader_sidebar_open = true;
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));

@@ -394,7 +394,7 @@ fn materialize(db: &Connection, journal: &OperationLog) -> Result<()> {
         match bookmark {
             Some(label)
                 if before != Some(&change)
-                    && database::paragraph_len(db, &key.book, &key.loc)?
+                    && database::mark_paragraph(db, &key.book, &key.loc)?
                         .is_some_and(|n| key.loc.off <= n) =>
             {
                 db.execute(
@@ -479,7 +479,7 @@ fn apply_annotation(db: &Connection, key: &AnnotationKey, mark: &Annotation) -> 
         )
         .optional()?;
     if owner.as_ref().is_some_and(|book| book != &key.book)
-        || !database::paragraph_len(db, &key.book, &mark.start)?.is_some_and(|n| mark.end_off <= n)
+        || !database::mark_paragraph(db, &key.book, &mark.start)?.is_some_and(|n| mark.end_off <= n)
     {
         return Ok(());
     }

@@ -443,3 +443,323 @@ mod tests {
         ));
     }
 }
+
+/// OpenAI-compatible streaming audio is 24 kHz, signed 16-bit mono, little
+/// endian. Keep backpressure at the sink, never buffer an entire utterance.
+pub fn stream_speech(
+    endpoint: &str,
+    key: String,
+    model: &str,
+    voice: &str,
+    text: &str,
+    accept: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    stream_speech_until(
+        endpoint,
+        key,
+        model,
+        voice,
+        text,
+        &std::sync::atomic::AtomicBool::new(false),
+        accept,
+    )
+}
+
+/// A stopped or superseded utterance must release the connection even while the
+/// service is still preparing the first audio bytes. Called on the audio worker.
+pub fn stream_speech_until(
+    endpoint: &str,
+    key: String,
+    model: &str,
+    voice: &str,
+    text: &str,
+    stop: &std::sync::atomic::AtomicBool,
+    mut accept: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let key = zeroize::Zeroizing::new(key);
+    let input = checked_excerpt(text).map_err(|e| e.to_string())?;
+    if [model, voice]
+        .iter()
+        .any(|s| s.trim().is_empty() || s.chars().count() > 256)
+    {
+        return Err(ReadingError::SpeechInput.to_string());
+    }
+    let base = parse_endpoint(endpoint).map_err(|e| e.to_string())?;
+    let url = base
+        .join("audio/speech")
+        .map_err(|_| Error::Endpoint.to_string())?;
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(65));
+    if url.scheme() == "http" {
+        builder = builder.no_proxy();
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let request = async {
+        let client = builder
+            .build()
+            .map_err(|e| crate::network_error(e).to_string())?;
+        let mut req = client.post(url).json(&json!({
+            "model":model.trim(),"voice":voice.trim(),"input":input,"response_format":"pcm"
+        }));
+        if !key.trim().is_empty() {
+            req = req.bearer_auth(key.trim());
+        }
+        let mut response = req
+            .send()
+            .await
+            .map_err(|e| crate::network_error(e).to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("朗读服务返回 HTTP {}", response.status().as_u16()));
+        }
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|header| header.to_str().ok())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !matches!(
+            mime,
+            "audio/pcm"
+                | "audio/x-pcm"
+                | "audio/raw"
+                | "application/octet-stream"
+                | "binary/octet-stream"
+        ) {
+            return Err("朗读服务需要支持 24 kHz 单声道 PCM 流式响应。".into());
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_SPEECH_BYTES as u64)
+        {
+            return Err(Error::ResponseTooLarge.to_string());
+        }
+        let mut pcm = Pcm::default();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "朗读连接中断")? {
+            for bytes in chunk.chunks(4800) {
+                if stop.load(Ordering::Acquire) {
+                    return Err("已停止".to_owned());
+                }
+                pcm.push(bytes, &mut accept)?;
+            }
+        }
+        pcm.finish()
+    };
+    runtime.block_on(async {
+        let mut job = std::pin::pin!(request);
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Err("已停止".into());
+            }
+            if let Ok(result) = tokio::time::timeout(Duration::from_millis(40), job.as_mut()).await
+            {
+                return result;
+            }
+        }
+    })
+}
+
+#[derive(Default)]
+struct Pcm {
+    remaining: Option<u8>,
+    received: usize,
+}
+
+impl Pcm {
+    fn push(
+        &mut self,
+        mut bytes: &[u8],
+        accept: &mut impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.received += bytes.len();
+        if self.received > MAX_SPEECH_BYTES {
+            return Err(Error::ResponseTooLarge.to_string());
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if let Some(byte) = self.remaining.take() {
+            accept(&[byte, bytes[0]])?;
+            bytes = &bytes[1..];
+        }
+        let end = bytes.len() & !1;
+        if end > 0 {
+            accept(&bytes[..end])?;
+        }
+        self.remaining = bytes.get(end).copied();
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if self.received == 0 || self.remaining.is_some() {
+            return Err("朗读服务返回了不完整的 PCM 音频。".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn stream_pcm(
+    mut reader: impl std::io::Read,
+    accept: &mut impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut pcm = Pcm::default();
+    let mut buffer = [0; 4800];
+    loop {
+        let n = reader.read(&mut buffer).map_err(|_| "朗读连接中断")?;
+        if n == 0 {
+            break;
+        }
+        pcm.push(&buffer[..n], accept)?;
+    }
+    pcm.finish()
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use std::io::{Cursor, Read};
+
+    #[test]
+    fn delivers_complete_samples_before_eof_and_stops_on_cancel() {
+        let mut sent = Vec::new();
+        stream_pcm(
+            Cursor::new([1, 2, 3]).chain(Cursor::new([4, 5, 6])),
+            &mut |chunk| {
+                sent.push(chunk.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(sent, [vec![1, 2], vec![3, 4], vec![5, 6]]);
+        assert!(stream_pcm(Cursor::new([1, 2, 3]), &mut |_| Ok(())).is_err());
+        let mut reader = Cursor::new(vec![0; 48_000]);
+        assert!(stream_pcm(&mut reader, &mut |_| Err("stop".into())).is_err());
+        assert!(reader.position() <= 4800);
+    }
+}
+
+#[cfg(test)]
+mod speech_http_tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        },
+        thread,
+        time::Instant,
+    };
+
+    fn request(listener: TcpListener) -> TcpStream {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut body = BufReader::new(&mut stream);
+        let mut path = String::new();
+        body.read_line(&mut path).unwrap();
+        assert_eq!(path.trim(), "POST /v1/audio/speech HTTP/1.1");
+        let mut length = None;
+        let mut auth = false;
+        for row in body.by_ref().lines() {
+            let row = row.unwrap();
+            if row.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = row.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    length = Some(v.trim().parse::<usize>().unwrap());
+                }
+                if k.eq_ignore_ascii_case("authorization") {
+                    auth = v.trim() == "Bearer fixture";
+                }
+            }
+        }
+        assert!(auth);
+        let mut data = vec![0; length.unwrap()];
+        body.read_exact(&mut data).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(
+            json,
+            json!({"input":"海风停了。","model":"speech","voice":"coral","response_format":"pcm"})
+        );
+        stream
+    }
+
+    #[test]
+    fn first_samples_arrive_before_end_of_chunked_response() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", server.local_addr().unwrap());
+        let (ack, seen) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let mut stream = request(server);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\n\x01\x02\x03\r\n").unwrap();
+            stream.flush().unwrap();
+            seen.recv_timeout(Duration::from_secs(3))
+                .expect("client buffered all audio");
+            stream.write_all(b"3\r\n\x04\x05\x06\r\n0\r\n\r\n").unwrap();
+        });
+        let mut out = Vec::new();
+        stream_speech(
+            &base,
+            "fixture".into(),
+            "speech",
+            "coral",
+            "海风停了。",
+            |samples| {
+                if out.is_empty() {
+                    ack.send(()).unwrap();
+                }
+                assert!(samples.len().is_multiple_of(2));
+                out.extend_from_slice(samples);
+                Ok(())
+            },
+        )
+        .unwrap();
+        worker.join().unwrap();
+        assert_eq!(out, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn stopping_during_header_wait_closes_connection() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", server.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let worker = thread::spawn(move || {
+            let mut stream = request(server);
+            signal.store(true, Ordering::Release);
+            let mut one = [0; 1];
+            if let Err(error) = stream.read(&mut one) {
+                assert!(!matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ));
+            }
+        });
+        let started = Instant::now();
+        let result = stream_speech_until(
+            &base,
+            "fixture".into(),
+            "speech",
+            "coral",
+            "海风停了。",
+            &stop,
+            |_| panic!(),
+        );
+        assert_eq!(result.unwrap_err(), "已停止");
+        worker.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+}

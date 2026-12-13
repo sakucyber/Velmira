@@ -53,7 +53,7 @@ struct ChapterRequest {
 struct ScrollPages {
     offset: f32,
     neighbours: Vec<(usize, TextureHandle)>,
-    loading: Option<u64>,
+    loading: Option<(u64, usize, Theme)>,
     prefetch_failed: bool,
     restore: Option<f32>,
     moved: bool,
@@ -225,7 +225,7 @@ pub struct Shown {
     pub raster_ms: f64,
 }
 
-/// What the floating reader bar asked the shell to do. The reader owns the
+/// What the reader footer asked the shell to do. The reader owns the
 /// page, the shell owns the sidebar and the bookmarks, so the bar only reports.
 #[cfg(not(target_os = "android"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -319,6 +319,7 @@ pub struct Reader {
     first_page: bool,
     layout: Option<Arc<PageLayout>>,
     pub annotations: Vec<Annotation>,
+    pub highlights: crate::insights::Highlights,
     selection: Option<(Loc, Loc)>,
     search_highlight: Option<(Loc, String)>,
     inline: InlineImages,
@@ -385,6 +386,7 @@ impl Reader {
             first_page: true,
             layout: None,
             annotations: Vec::new(),
+            highlights: Default::default(),
             selection: None,
             search_highlight: None,
             inline: InlineImages::default(),
@@ -416,8 +418,53 @@ impl Reader {
     pub fn chapter_index(&self) -> u32 {
         self.book.as_ref().map_or(0, |book| book.chapter)
     }
-    pub fn toc(&self) -> &[String] {
-        self.book.as_ref().map_or(&[], |book| book.toc.as_slice())
+    pub fn chapter_count(&self) -> usize {
+        self.book
+            .as_ref()
+            .map_or(0, |book| book.summary.chapter_count as usize)
+    }
+
+    pub fn toc_title(&self, index: usize) -> std::borrow::Cow<'_, str> {
+        if let Some(book) = self.book.as_ref() {
+            if let Some(title) = book.toc.get(index) {
+                return title.as_str().into();
+            }
+            if index == book.chapter as usize {
+                return book.title.as_str().into();
+            }
+        }
+        format!("第{}部分", index + 1).into()
+    }
+
+    pub fn matching_chapters(&self, query: &str) -> Option<Vec<usize>> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return None;
+        }
+        let book = self.book.as_ref()?;
+        if book.toc.is_empty() {
+            // For huge directories, jump directly by number without creating
+            // a potentially unbounded list or scanning all labels per frame.
+            let index = query
+                .trim_start_matches('第')
+                .trim_end_matches("部分")
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1));
+            return Some(
+                index
+                    .filter(|&n| n < self.chapter_count())
+                    .into_iter()
+                    .collect(),
+            );
+        }
+        Some(
+            book.toc
+                .iter()
+                .enumerate()
+                .filter_map(|(index, title)| title.to_lowercase().contains(&query).then_some(index))
+                .collect(),
+        )
     }
     pub fn loc(&self) -> Option<Loc> {
         self.book.as_ref().map(|book| book.loc)
@@ -529,6 +576,74 @@ impl Reader {
         (!selected.is_empty()).then_some(selected)
     }
 
+    pub fn scene_source(&self) -> Option<String> {
+        self.selected_text().or_else(|| {
+            let page = self.visible_page()?;
+            let text = self.page_text(&page, vm_ai::cast::MAX_PASSAGE);
+            (!text.trim().is_empty()).then_some(text)
+        })
+    }
+
+    pub fn visible_page(&self) -> Option<crate::insights::Page> {
+        let book = self.book.as_ref()?;
+        let layout = self.layout.as_ref()?;
+        let start = layout.page_start(self.page)?;
+        if start.chapter != book.chapter || self.page_count == 0 {
+            return None;
+        }
+        Some(crate::insights::Page {
+            book: book.summary.id.clone(),
+            start,
+            end: layout.page_start(self.page + 1),
+        })
+    }
+
+    pub fn page_text(&self, page: &crate::insights::Page, limit: usize) -> String {
+        let Some(book) = &self.book else {
+            return String::new();
+        };
+        let mut remaining = limit;
+        let mut text = String::new();
+        for (i, line) in book
+            .paragraphs
+            .iter()
+            .enumerate()
+            .skip(page.start.para as usize)
+        {
+            let index = i as u32;
+            if remaining == 0 || page.end.is_some_and(|end| end.para < index) {
+                break;
+            }
+            let skip = if index == page.start.para {
+                page.start.off as usize
+            } else {
+                0
+            };
+            let count = page
+                .end
+                .filter(|end| end.para == index)
+                .map_or(remaining, |end| (end.off as usize).saturating_sub(skip));
+            if count == 0 {
+                break;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+                remaining -= 1;
+            }
+            for ch in line.chars().skip(skip).take(count.min(remaining)) {
+                text.push(ch);
+                remaining -= 1;
+            }
+        }
+        text
+    }
+
+    pub fn set_cards(&mut self, page: &crate::insights::Page, cast: &vm_ai::cast::Cast) {
+        if let Some(book) = &self.book {
+            self.highlights.marks = crate::insights::markers(cast, page, &book.paragraphs);
+        }
+    }
+
     pub fn current_paragraph(&self) -> Option<String> {
         let book = self.book.as_ref()?;
         book.paragraphs.get(book.loc.para as usize).cloned()
@@ -559,7 +674,7 @@ impl Reader {
         (self.page + 1, self.page_count)
     }
 
-    /// The floating bar reports sidebar and bookmark requests here; the shell
+    /// The footer reports sidebar and bookmark requests here; the shell
     /// drains them once per frame.
     #[cfg(not(target_os = "android"))]
     pub fn take_bar_requests(&mut self) -> BarRequests {
@@ -878,6 +993,7 @@ impl Reader {
         self.missing_glyphs = 0;
         self.layout = None;
         self.annotations.clear();
+        self.highlights = Default::default();
         self.clear_selection();
         #[cfg(target_os = "android")]
         {
@@ -962,6 +1078,7 @@ impl Reader {
         self.page_count = 0;
         self.layout = None;
         self.annotations.clear();
+        self.highlights = Default::default();
         self.selection = None;
         self.inline = InlineImages {
             awaiting_list: self.is_epub(),
@@ -995,26 +1112,33 @@ impl Reader {
                         .then(|| Err("Layout worker exited".into()));
                 }
             };
-            if self.scroll.loading == Some(id) {
-                self.scroll.loading = None;
+            if self.scroll.loading.is_some_and(|(token, _, _)| token == id) {
+                let (_, expected, theme) = self.scroll.loading.take().unwrap();
+                if self.running.is_some()
+                    || self.layout_dirty
+                    || !self
+                        .texture
+                        .as_ref()
+                        .is_some_and(|(_, current)| *current == theme)
+                {
+                    continue;
+                }
                 let Ok(page) = result else {
                     // Avoid a redraw/retry loop. A normal page turn or reflow
                     // replaces the cache and enables prefetch again.
                     self.scroll.prefetch_failed = true;
                     continue;
                 };
-                if page.index.abs_diff(self.page) == 1
+                if page.index == expected
+                    && page.index.abs_diff(self.page) == 1
+                    && !self.scroll.neighbours.iter().any(|(i, _)| *i == page.index)
                     && self
                         .layout
                         .as_ref()
                         .is_some_and(|l| Arc::ptr_eq(l, &page.layout))
                 {
-                    let image = ColorImage::from_rgba_unmultiplied(
-                        [page.raster.width as usize, page.raster.height as usize],
-                        &page.raster.rgba,
-                    );
                     let texture =
-                        ctx.load_texture("reader-neighbour", image, TextureOptions::LINEAR);
+                        ctx.load_texture("reader-neighbour", page.image, TextureOptions::LINEAR);
                     self.scroll.neighbours.push((page.index, texture));
                 }
                 continue;
@@ -1054,13 +1178,7 @@ impl Reader {
             {
                 self.search_highlight = None;
             }
-            let image = ColorImage::from_rgba_unmultiplied(
-                [
-                    rendered.raster.width as usize,
-                    rendered.raster.height as usize,
-                ],
-                &rendered.raster.rgba,
-            );
+            let image = rendered.image;
             self.scroll = ScrollPages::default();
             if self.page_style == PageStyle::Continuous
                 && matches!(request.position, Flip::Keep(_))
@@ -1119,7 +1237,11 @@ impl Reader {
                         .any(|item| item.ordinal == *id)
                 });
             }
-            self.selection = None;
+            // Docking selection actions changes the available page height.
+            // Preserve the selection during this same-position reflow.
+            if !matches!(request.position, Flip::Keep(_)) || request.turn != 0 {
+                self.selection = None;
+            }
             let first = std::mem::replace(&mut self.first_page, false);
             return Some(Ok(Shown {
                 first,
@@ -1127,6 +1249,72 @@ impl Reader {
                 raster_ms: rendered.raster_ms,
             }));
         }
+    }
+
+    // A cached turn only swaps handles. Keep the outgoing page for a
+    // reverse turn. Reflow or a chapter change drops both neighbours.
+    fn cached_turn(&mut self, ctx: &egui::Context, theme: Theme) -> bool {
+        let Some(Request {
+            position: Flip::Page(page),
+            turn,
+            ..
+        }) = self.pending
+        else {
+            return false;
+        };
+        if self.running.is_some()
+            || self.layout_dirty
+            || self.chapter_request.is_some()
+            || self.page_style == PageStyle::Continuous
+            || self.page.abs_diff(page) != 1
+        {
+            return false;
+        }
+        let (Some(book), Some(layout), Some((current, old_theme))) =
+            (&mut self.book, &self.layout, &mut self.texture)
+        else {
+            return false;
+        };
+        if *old_theme != theme || book.summary.format != vm_core::BookFormat::Txt {
+            return false;
+        }
+        let Some(loc) = layout.page_start(page) else {
+            return false;
+        };
+        let Some((index, next)) = self.scroll.neighbours.iter_mut().find(|(i, _)| *i == page)
+        else {
+            return false;
+        };
+        *index = self.page;
+        std::mem::swap(current, next);
+        self.turn = Some(PageTurn {
+            previous: next.clone(),
+            scale: self.render_scale,
+            theme,
+            direction: f32::from(turn),
+            start: ctx.input(|i| i.time),
+            illustrations: Vec::new(),
+        });
+        self.page = page;
+        self.scroll
+            .neighbours
+            .retain(|(i, _)| i.abs_diff(page) == 1);
+        self.pending = None;
+        self.selection = None;
+        if self
+            .search_highlight
+            .as_ref()
+            .is_some_and(|(mark, _)| layout.page_for(*mark) != Some(page))
+        {
+            self.search_highlight = None;
+        }
+        book.loc = loc;
+        if book.summary.progress != Some(loc) {
+            book.summary.progress = Some(loc);
+            self.unsaved = Some(loc);
+        }
+        ctx.request_repaint();
+        true
     }
 
     fn prefetch_neighbour(&mut self, ctx: &egui::Context, theme: Theme) {
@@ -1143,7 +1331,7 @@ impl Reader {
                 color: theme.colors().1.to_array(),
             };
             match self.worker.send.try_send((self.next_id, cmd)) {
-                Ok(()) => self.scroll.loading = Some(self.next_id),
+                Ok(()) => self.scroll.loading = Some((self.next_id, page, theme)),
                 Err(TrySendError::Full(_)) => ctx.request_repaint_after(Duration::from_millis(20)),
                 Err(TrySendError::Disconnected(_)) => {}
             }
@@ -1448,13 +1636,26 @@ impl Reader {
         if navigation.is_some_and(|action| action != Navigation::Tools) && tap.is_none() {
             self.selection = None;
         }
-        if self.page_style == PageStyle::Continuous
-            && self.running.is_none()
+        let idle = self.running.is_none()
             && self.pending.is_none()
             && self.chapter_request.is_none()
-            && !self.layout_dirty
+            && !self.layout_dirty;
+        if idle
+            && displayed_theme == theme
+            && !resizing
+            && (self.page_style == PageStyle::Continuous
+                || (self
+                    .book
+                    .as_ref()
+                    .is_some_and(|b| b.summary.format == vm_core::BookFormat::Txt)
+                    && self
+                        .texture
+                        .as_ref()
+                        .is_some_and(|(texture, _)| texture.byte_size() <= 8 * 1024 * 1024)))
         {
             self.prefetch_neighbour(ui.ctx(), theme);
+        }
+        if self.page_style == PageStyle::Continuous && idle {
             if self
                 .scroll
                 .neighbours
@@ -1621,6 +1822,37 @@ impl Reader {
                         painter.rect_filled(egui::Rect::from_min_size(position, size), 2.0, color);
                     }
                 };
+                for mark in &self.highlights.marks {
+                    let color = if mark.place {
+                        Color32::from_rgb(78, 148, 213)
+                    } else {
+                        Color32::from_rgb(43, 164, 122)
+                    };
+                    for r in layout.range_rects(page, (mark.start, mark.end)) {
+                        let label =
+                            illustration_rect(r, visible.min, scale).intersect(content_clip);
+                        if !label.is_positive() {
+                            continue;
+                        }
+                        painter.rect_filled(label, 3, color.gamma_multiply(0.14));
+                        painter.line_segment(
+                            [label.left_bottom(), label.right_bottom()],
+                            egui::Stroke::new(1.25_f32, color),
+                        );
+                        if !blocked && self.turn.is_none() {
+                            if ui.input(|i| {
+                                i.pointer.hover_pos().is_some_and(|pos| label.contains(pos))
+                            }) {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if tap.is_some_and(|point| label.expand(1.0).contains(point)) {
+                                self.highlights.tapped = Some(mark.index);
+                                navigation = None;
+                                tap = None;
+                            }
+                        }
+                    }
+                }
                 for mark in &self.annotations {
                     let color = match mark.color {
                         AnnotationColor::Yellow => {
@@ -1837,104 +2069,92 @@ impl Reader {
             }
             #[cfg(not(target_os = "android"))]
             {
-                // A floating bar over the reserved footer band, so the page
-                // keeps its full height and nothing covers the text.
-                let band = egui::Rect::from_min_max(
-                    egui::pos2(rect.left(), rect.bottom() + 6.0),
-                    egui::pos2(rect.right(), rect.bottom() + footer - 6.0),
+                // Draw controls in the reserved footer, separated from the text.
+                let band =
+                    egui::Rect::from_min_size(rect.left_bottom(), egui::vec2(rect.width(), footer));
+                ui.painter().line_segment(
+                    [band.left_top(), band.right_top()],
+                    egui::Stroke::new(1.0_f32, p.line),
                 );
-                let width = (band.width() * 0.56).clamp(320.0, 560.0);
-                let pill =
+                let width = (band.width() - 16.0).clamp(0.0, 600.0);
+                let compact = width < 355.0;
+                let inner =
                     egui::Rect::from_center_size(band.center(), egui::vec2(width, band.height()));
-                let inner = pill.shrink2(egui::vec2(10.0, 0.0));
                 let tone = if blocked { p.line } else { p.muted };
                 let mut requests = BarRequests::default();
                 let mut turn = 0i8;
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    egui::Frame::new()
-                        .fill(p.surface)
-                        .stroke(egui::Stroke::new(1.0_f32, p.line))
-                        .corner_radius(pill.height() / 2.0)
-                        .shadow(egui::epaint::Shadow {
-                            offset: [0, 6],
-                            blur: 18,
-                            spread: 0,
-                            color: Color32::from_black_alpha(if night { 92 } else { 32 }),
-                        })
-                        .outer_margin(egui::Margin::symmetric(10, 0))
-                        .show(ui, |ui| {
-                            ui.set_height(pill.height());
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                if crate::icons::button(
-                                    ui,
-                                    crate::icons::Icon::ChevronLeft,
-                                    tone,
-                                    18.0,
-                                    tr("上一页", "Previous"),
-                                )
-                                .clicked()
-                                    && !blocked
-                                {
-                                    turn = -1;
-                                }
-                                let track_width = (ui.available_width() - 152.0).clamp(40.0, 400.0);
-                                ui.add_space(4.0);
-                                crate::ui::progress_bar(ui, p, track_width, fraction);
-                                ui.add_space(4.0);
-                                if crate::icons::button(
-                                    ui,
-                                    crate::icons::Icon::ChevronRight,
-                                    tone,
-                                    18.0,
-                                    tr("下一页", "Next"),
-                                )
-                                .clicked()
-                                    && !blocked
-                                {
-                                    turn = 1;
-                                }
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} / {}",
-                                        self.page + 1,
-                                        self.page_count
-                                    ))
-                                    .size(12.0)
-                                    .color(tone),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if crate::icons::button(
-                                            ui,
-                                            crate::icons::Icon::Bookmark,
-                                            tone,
-                                            18.0,
-                                            tr("书签", "Bookmark"),
-                                        )
-                                        .clicked()
-                                            && !blocked
-                                        {
-                                            requests.bookmark = true;
-                                        }
-                                        if crate::icons::button(
-                                            ui,
-                                            crate::icons::Icon::Contents,
-                                            tone,
-                                            18.0,
-                                            tr("目录", "Contents"),
-                                        )
-                                        .clicked()
-                                            && !blocked
-                                        {
-                                            requests.contents = true;
-                                        }
-                                    },
-                                );
-                            });
-                        });
+                    ui.set_height(inner.height());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if crate::icons::button(
+                            ui,
+                            crate::icons::Icon::ChevronLeft,
+                            tone,
+                            18.0,
+                            tr("上一页", "Previous"),
+                        )
+                        .clicked()
+                            && !blocked
+                        {
+                            turn = -1;
+                        }
+                        let track_width = (ui.available_width()
+                            - if compact { 142.0 } else { 218.0 })
+                        .clamp(12.0, 400.0);
+                        ui.add_space(4.0);
+                        crate::ui::progress_bar(ui, p, track_width, fraction);
+                        ui.add_space(4.0);
+                        if crate::icons::button(
+                            ui,
+                            crate::icons::Icon::ChevronRight,
+                            tone,
+                            18.0,
+                            tr("下一页", "Next"),
+                        )
+                        .clicked()
+                            && !blocked
+                        {
+                            turn = 1;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!("{} / {}", self.page + 1, self.page_count))
+                                .size(12.0)
+                                .color(tone),
+                        );
+                        if !compact {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if crate::icons::button(
+                                        ui,
+                                        crate::icons::Icon::Bookmark,
+                                        tone,
+                                        18.0,
+                                        tr("书签", "Bookmark"),
+                                    )
+                                    .clicked()
+                                        && !blocked
+                                    {
+                                        requests.bookmark = true;
+                                    }
+                                    if crate::icons::button(
+                                        ui,
+                                        crate::icons::Icon::Contents,
+                                        tone,
+                                        18.0,
+                                        tr("目录", "Contents"),
+                                    )
+                                    .clicked()
+                                        && !blocked
+                                    {
+                                        requests.contents = true;
+                                    }
+                                },
+                            );
+                        }
+                    });
                 });
                 if turn != 0 {
                     navigation = Some(Navigation::Page(turn));
@@ -1965,6 +2185,9 @@ impl Reader {
     }
 
     fn submit(&mut self, ctx: &egui::Context, geometry: PageGeometry, theme: Theme) {
+        if self.cached_turn(ctx, theme) {
+            return;
+        }
         let Some(book) = self.book.as_ref() else {
             return;
         };
@@ -2463,6 +2686,55 @@ mod tests {
         assert!(geometry.page.font_size <= 128.0);
         assert!(geometry.page.line_height <= 256.0);
         assert!((geometry.page.font_size / geometry.scale - 48.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn cached_turns_preserve_progress_and_reject_stale_pages() {
+        let mut paginator = vm_text::Paginator::from_static_font_data(crate::workers::cjk_font());
+        let layout = Arc::new(
+            paginator
+                .paginate(
+                    1,
+                    &["风起时，书页微微翻动。"; 40],
+                    PageBox {
+                        width: 400.0,
+                        height: 200.0,
+                        font_size: 16.0,
+                        line_height: 20.0,
+                    },
+                )
+                .unwrap(),
+        );
+        let ctx = egui::Context::default();
+        let texture = || {
+            ctx.load_texture(
+                "test",
+                ColorImage::filled([2, 2], Color32::WHITE),
+                TextureOptions::LINEAR,
+            )
+        };
+        let mut r = reader();
+        let current = texture();
+        let next = texture();
+        r.layout = Some(layout.clone());
+        r.texture = Some((current.clone(), Theme::Paper));
+        r.scroll.neighbours = vec![(0, texture()), (2, next.clone())];
+        r.request_navigation(Navigation::Page(1));
+        assert!(!r.cached_turn(&ctx, Theme::Night));
+        r.layout_dirty = true;
+        assert!(!r.cached_turn(&ctx, Theme::Paper));
+        r.layout_dirty = false;
+        assert!(r.cached_turn(&ctx, Theme::Paper));
+        assert_eq!(r.texture.as_ref().unwrap().0.id(), next.id());
+        assert_eq!(r.turn.as_ref().unwrap().previous.id(), current.id());
+        assert_eq!(r.unsaved().unwrap().1, layout.page_start(2).unwrap());
+        assert_eq!(r.scroll.neighbours.len(), 1);
+        r.page_style = PageStyle::Scroll;
+        r.request_navigation(Navigation::Page(-1));
+        assert!(r.cached_turn(&ctx, Theme::Paper));
+        assert_eq!(r.texture.as_ref().unwrap().0.id(), current.id());
+        assert_eq!(r.unsaved().unwrap().1, layout.page_start(1).unwrap());
+        assert!(r.pending.is_none() && r.running.is_none());
     }
 
     #[test]

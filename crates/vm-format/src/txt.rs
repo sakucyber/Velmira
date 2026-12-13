@@ -1,6 +1,5 @@
 use std::borrow::Cow;
-use std::fs::File;
-use std::io::Read;
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -10,7 +9,9 @@ use vm_core::{ImportedChapter, ImportedText, TxtEncoding};
 
 use crate::FormatError;
 
-pub const MAX_TXT_BYTES: usize = 64 * 1024 * 1024;
+mod stream;
+pub use stream::TxtReader;
+
 const FALLBACK_CHUNK_CHARS: usize = 3000;
 const CHAPTER_TITLE_MAX_LEN: usize = 40;
 
@@ -34,53 +35,11 @@ pub fn read_txt(path: &Path) -> Result<ImportedText, FormatError> {
 }
 
 pub fn read_txt_detailed(path: &Path) -> Result<ParsedTxt, FormatError> {
-    let file = File::open(path)?;
-    if file.metadata()?.len() > MAX_TXT_BYTES as u64 {
-        return Err(FormatError::TooLarge);
-    }
-    let mut bytes = Vec::new();
-    // Check the actual bytes too, in case the file changed after the metadata read.
-    file.take(MAX_TXT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    let file_name = path.file_name().map(|name| name.to_string_lossy());
-    parse_txt_detailed(&bytes, file_name.as_deref().unwrap_or_default())
+    TxtReader::open(path, |_| {})?.collect()
 }
 
 pub fn parse_txt_detailed(bytes: &[u8], file_name: &str) -> Result<ParsedTxt, FormatError> {
-    if bytes.len() > MAX_TXT_BYTES {
-        return Err(FormatError::TooLarge);
-    }
-    let (decoded, encoding, legacy_encoding, encoding_degraded) = decode(bytes);
-    let text = normalize(&decoded);
-    if trim(&text).is_empty() {
-        return Err(FormatError::Empty);
-    }
-
-    let (fallback_title, fallback_author) = title_author_from_filename(file_name);
-    let (title, author) = extract_meta(&text);
-    let title = title.unwrap_or(fallback_title).to_owned();
-    let author = author.or(fallback_author).map(str::to_owned);
-
-    let chapters = if is_chaptered(&text) {
-        split_chapters(&text)
-    } else {
-        split_fixed(&text)
-    };
-    Ok(ParsedTxt {
-        paragraph_count: chapters
-            .iter()
-            .map(|chapter| chapter.paragraphs.len())
-            .sum(),
-        text: ImportedText {
-            title,
-            encoding,
-            chapters,
-        },
-        author,
-        legacy_encoding,
-        encoding_degraded,
-        total_chars: text.chars().count(),
-    })
+    TxtReader::new(Cursor::new(bytes), bytes.len() as u64, file_name, |_| {})?.collect()
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> (Cow<'_, str>, TxtEncoding, &'static str, bool) {
@@ -196,7 +155,18 @@ fn normalize(text: &str) -> Cow<'_, str> {
         matches!(ch, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')
     }
 
-    if !text.contains(|ch| ch == '\r' || is_zero_width(ch)) {
+    // Skip the scalar-by-scalar walk for ordinary UTF-8, including curly
+    // quotation marks (which share a prefix with the zero-width characters).
+    let bytes = text.as_bytes();
+    if !memchr::memchr3_iter(b'\r', 0xe2, 0xef, bytes).any(|i| {
+        matches!(
+            &bytes[i..],
+            [b'\r', ..]
+                | [0xe2, 0x80, 0x8b..=0x8f, ..]
+                | [0xe2, 0x81, 0xa0, ..]
+                | [0xef, 0xbb, 0xbf, ..]
+        )
+    }) {
         return Cow::Borrowed(text);
     }
     let mut normalized = String::with_capacity(text.len());
@@ -302,7 +272,7 @@ fn heading_delimiter(rest: &str) -> bool {
 }
 
 fn heading(line: &str) -> Option<bool> {
-    if line.is_empty() || line.chars().nth(CHAPTER_TITLE_MAX_LEN).is_some() {
+    if line.len() > CHAPTER_TITLE_MAX_LEN * 4 || line.chars().count() > CHAPTER_TITLE_MAX_LEN {
         return None;
     }
     // Most prose cannot match any heading. Keep regex work off that path.
@@ -334,64 +304,8 @@ fn heading(line: &str) -> Option<bool> {
     }
 }
 
-fn is_chaptered(text: &str) -> bool {
-    text.split('\n')
-        .filter_map(|line| heading(trim(line)))
-        .take(3)
-        .filter(|strong| *strong)
-        .take(2)
-        .count()
-        == 2
-}
-
 fn push_paragraph(chapter: &mut ImportedChapter, line: &str) {
     if !line.is_empty() && !(chapter.paragraphs.is_empty() && CHAPTER_PREAMBLE.is_match(line)) {
         chapter.paragraphs.push(line.to_owned());
     }
-}
-
-fn split_chapters(text: &str) -> Vec<ImportedChapter> {
-    let mut chapters: Vec<ImportedChapter> = Vec::new();
-    for line in text.split('\n').map(trim) {
-        if heading(line).is_some() {
-            chapters.push(ImportedChapter {
-                title: line.to_owned(),
-                paragraphs: Vec::new(),
-            });
-        } else if let Some(chapter) = chapters.last_mut() {
-            push_paragraph(chapter, line);
-        }
-    }
-    chapters
-}
-
-fn split_fixed(mut remaining: &str) -> Vec<ImportedChapter> {
-    let mut chapters = Vec::new();
-    while !remaining.is_empty() {
-        let mut end = remaining.len();
-        let mut newline = None;
-        for (index, (byte, ch)) in remaining.char_indices().enumerate() {
-            if index == FALLBACK_CHUNK_CHARS {
-                end = newline.unwrap_or(byte);
-                break;
-            }
-            if index > FALLBACK_CHUNK_CHARS / 2 && ch == '\n' {
-                newline = Some(byte);
-            }
-        }
-        let (chunk, rest) = remaining.split_at(end);
-        remaining = rest;
-        let mut chapter = ImportedChapter {
-            title: String::new(),
-            paragraphs: Vec::new(),
-        };
-        for line in chunk.split('\n').map(trim) {
-            push_paragraph(&mut chapter, line);
-        }
-        if !chapter.paragraphs.is_empty() {
-            chapter.title = format!("第{}部分", chapters.len() + 1);
-            chapters.push(chapter);
-        }
-    }
-    chapters
 }

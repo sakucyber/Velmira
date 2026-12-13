@@ -39,9 +39,11 @@ struct Book {
 
 enum Work {
     Inspect,
+    Preview(usize),
     Generate {
         plan: Plan,
         service: Arc<ComicService>,
+        voice: bool,
     },
     Export,
     Reset,
@@ -54,7 +56,54 @@ struct State {
     status: String,
 }
 
+struct Preview {
+    source: String,
+    cast: Option<vm_ai::cast::Cast>,
+    index: usize,
+    chapter: u32,
+    image: Option<vm_media::RgbaImage>,
+    captions: Vec<String>,
+}
+
+fn preview(folder: &Path, index: usize) -> Result<Preview, String> {
+    let project = vm_ai::manga::Project::open(&folder.join("pages.sqlite3"), "automatic")
+        .map_err(|e| e.to_string())?;
+    let pages = project.pages().map_err(|e| e.to_string())?;
+    let page = pages.get(index).ok_or("尚未生成这页")?;
+    let image = if page.rendered {
+        Some(project.preview(page).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let captions = page
+        .draft
+        .storyboard
+        .as_ref()
+        .map(|board| {
+            board
+                .panels
+                .iter()
+                .map(|panel| panel.source_quote.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Preview {
+        source: page
+            .draft
+            .source
+            .chars()
+            .take(vm_ai::cast::MAX_PASSAGE)
+            .collect(),
+        cast: None,
+        index,
+        chapter: page.draft.chapter,
+        image,
+        captions,
+    })
+}
+
 enum Update {
+    Preview(Preview, bool),
     Stage(Progress, u32, Stage),
     Finished(State, Option<Export>),
 }
@@ -69,6 +118,13 @@ struct Task {
     pause: Arc<AtomicBool>,
     generation: bool,
     receive: Receiver<Update>,
+    deferred: Option<Preview>,
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.pause.store(true, Ordering::Release);
+    }
 }
 
 pub struct AutomaticManga {
@@ -78,8 +134,12 @@ pub struct AutomaticManga {
     task: Option<Task>,
     export: Option<Export>,
     confirm_reset: bool,
-    #[cfg(not(target_os = "android"))]
-    pub visible: bool,
+    page: usize,
+    chapter: u32,
+    texture: Option<egui::TextureHandle>,
+    captions: Vec<String>,
+    fresh: bool,
+    cast: vm_ai::cast::Cast,
 }
 
 impl AutomaticManga {
@@ -91,8 +151,12 @@ impl AutomaticManga {
             task: None,
             export: None,
             confirm_reset: false,
-            #[cfg(not(target_os = "android"))]
-            visible: false,
+            page: 0,
+            chapter: 0,
+            texture: None,
+            captions: Vec::new(),
+            fresh: false,
+            cast: Default::default(),
         }
     }
 
@@ -130,20 +194,76 @@ impl AutomaticManga {
         });
         self.confirm_reset = false;
         self.state = State::default();
+        self.texture = None;
+        self.captions.clear();
+        self.page = 0;
+        self.fresh = false;
+        self.cast = Default::default();
         self.start(ctx, Work::Inspect);
         true
     }
 
-    pub fn poll(&mut self) {
-        if let Some(task) = &self.task {
+    pub fn poll(&mut self, ctx: &egui::Context, approved: bool, visible: bool, speaking: bool) {
+        let active = approved && visible;
+        if !active {
+            self.fresh = false;
+            self.cast = Default::default();
+        }
+        if let Some(task) = &mut self.task {
+            if task.generation && !active {
+                task.pause.store(true, Ordering::Release);
+            }
             loop {
-                match task.receive.try_recv() {
+                let update = match task.deferred.take() {
+                    Some(item) => Ok(Update::Preview(item, true)),
+                    None => task.receive.try_recv(),
+                };
+                match update {
+                    Ok(Update::Preview(item, fresh)) => {
+                        let narrate = fresh && active && !task.pause.load(Ordering::Acquire);
+                        // Always show the completed art for the current page. Hold
+                        // the next page until its voice can start without cutting
+                        // off the preceding line. The worker's channel is bounded.
+                        if narrate && speaking {
+                            task.deferred = Some(item);
+                            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                            break;
+                        }
+                        if self.page != item.index {
+                            self.cast = Default::default();
+                            self.fresh = false;
+                        }
+                        self.page = item.index;
+                        self.chapter = item.chapter;
+                        self.captions = item.captions;
+                        if let Some(cast) = item.cast.filter(|_| active) {
+                            self.cast = cast;
+                        }
+                        self.fresh |= narrate;
+                        self.texture = item.image.map(|image| {
+                            ctx.load_texture(
+                                "automatic-manga-preview",
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [image.width as usize, image.height as usize],
+                                    &image.pixels,
+                                ),
+                                egui::TextureOptions::LINEAR,
+                            )
+                        });
+                        if self.fresh {
+                            // Give the preview a frame to start this page's lines
+                            // even when the image was already in the event queue.
+                            ctx.request_repaint();
+                            break;
+                        }
+                    }
                     Ok(Update::Stage(progress, chapter, stage)) => {
                         self.state.progress = Some(progress);
                         let name = match stage {
                             Stage::Reading => "正在选取原文",
                             Stage::Storyboard => "正在生成分镜",
                             Stage::Rendering => "正在生成画面",
+                            Stage::PageReady => "漫画页已就绪",
                         };
                         self.state.status = format!("第 {} 章 · {name}", chapter + 1);
                     }
@@ -165,6 +285,72 @@ impl AutomaticManga {
         }
     }
 
+    pub fn preview(&mut self, ui: &mut egui::Ui, cloud: &mut crate::insights::Insights) {
+        let done = self.state.progress.map_or(0, |p| p.done as usize);
+        if std::mem::take(&mut self.fresh) && cloud.auto_voice() {
+            if let Some(book) = &self.book {
+                cloud.remember_tones(&book.id, &mut self.cast);
+            }
+            let clips = self
+                .captions
+                .iter()
+                .map(|text| crate::audio::Clip::Speak {
+                    text: text.clone(),
+                    voice: cloud.voice.select(
+                        self.cast
+                            .speaker(text, text)
+                            .or_else(|| cloud.cast.speaker(text, text)),
+                    ),
+                    save: None,
+                })
+                .collect();
+            cloud.audio.play(ui.ctx(), &cloud.voice, clips);
+        }
+        if self.texture.is_none() && self.captions.is_empty() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!(
+                "第 {} 章 · 第 {} 页",
+                self.chapter + 1,
+                self.page + 1
+            ));
+            if ui
+                .add_enabled(
+                    self.task.is_none() && self.page > 0,
+                    egui::Button::new("上一页"),
+                )
+                .clicked()
+            {
+                self.start(ui.ctx(), Work::Preview(self.page - 1));
+            }
+            if ui
+                .add_enabled(
+                    self.task.is_none() && self.page + 1 < done,
+                    egui::Button::new("下一页"),
+                )
+                .clicked()
+            {
+                self.start(ui.ctx(), Work::Preview(self.page + 1));
+            }
+        });
+        if let Some(texture) = &self.texture {
+            let height = (ui.ctx().screen_rect().height() * 0.5).max(108.0);
+            let factor =
+                (ui.available_width() / texture.size_vec2().x).min(height / texture.size_vec2().y);
+            ui.vertical_centered(|ui| {
+                ui.image((texture.id(), texture.size_vec2() * factor));
+            });
+        }
+        if cloud.audio.busy() && ui.button("停止朗读").clicked() {
+            cloud.audio.stop();
+        }
+        for (n, caption) in self.captions.iter().enumerate() {
+            ui.label(format!("{:02}   {caption}", n + 1));
+        }
+        ui.separator();
+    }
+
     pub fn take_export(&mut self) -> Option<Export> {
         self.export.take()
     }
@@ -174,6 +360,7 @@ impl AutomaticManga {
         ui: &mut egui::Ui,
         layout: Layout,
         style: &str,
+        voice: bool,
         service: impl FnOnce() -> Result<Arc<ComicService>, String>,
     ) {
         let Some(book) = &mut self.book else {
@@ -324,7 +511,13 @@ impl AutomaticManga {
                         Err("自动漫画项目需要配置分镜和生图模型。".into())
                     }
                 }) {
-                    Ok(service) => operation = Some(Work::Generate { plan, service }),
+                    Ok(service) => {
+                        operation = Some(Work::Generate {
+                            plan,
+                            service,
+                            voice,
+                        })
+                    }
                     Err(error) => self.state.status = error,
                 }
             }
@@ -335,6 +528,8 @@ impl AutomaticManga {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("确认清空").clicked() {
                         operation = Some(Work::Reset);
+                        self.captions.clear();
+                        self.texture = None;
                         self.confirm_reset = false;
                     }
                     if ui.button("取消").clicked() {
@@ -364,10 +559,24 @@ impl AutomaticManga {
         let worker_pause = Arc::clone(&pause);
         let generation = matches!(work, Work::Generate { .. });
         let ctx = ctx.clone();
-        let (send, receive) = bounded(8);
+        let (send, receive) = bounded(3);
         match thread::Builder::new()
             .name("velmira-automatic-manga".into())
             .spawn(move || {
+                let speech_service = match &work {
+                    Work::Generate {
+                        service,
+                        voice: true,
+                        ..
+                    } => Some(Arc::clone(service)),
+                    _ => None,
+                };
+                let inspect_only = matches!(work, Work::Inspect);
+                let selected = if let Work::Preview(n) = &work {
+                    Some(*n)
+                } else {
+                    None
+                };
                 let result = process(
                     &data,
                     &folder,
@@ -376,6 +585,24 @@ impl AutomaticManga {
                     &worker_pause,
                     |progress, chapter, stage| {
                         let _ = send.try_send(Update::Stage(progress, chapter, stage));
+                        let page = match stage {
+                            Stage::Rendering => Some((progress.done, true)),
+                            Stage::PageReady => Some((progress.done.saturating_sub(1), false)),
+                            _ => None,
+                        };
+                        if let Some((idx, fresh)) = page {
+                            if let Ok(mut item) = preview(&folder, idx as usize) {
+                                // Later chapters can have an entirely different cast
+                                // from the visible reader page.
+                                if fresh && !worker_pause.load(Ordering::Acquire) {
+                                    if let Some(service) = &speech_service {
+                                        item.cast =
+                                            vm_ai::cast::Cast::analyze(service, &item.source).ok();
+                                    }
+                                }
+                                let _ = send.send(Update::Preview(item, fresh));
+                            }
+                        }
                         ctx.request_repaint();
                     },
                 );
@@ -386,6 +613,24 @@ impl AutomaticManga {
                         ..State::default()
                     },
                 };
+                let requested = selected.or_else(|| {
+                    if inspect_only {
+                        state
+                            .progress
+                            .and_then(|p| p.done.checked_sub(1))
+                            .map(|n| n as usize)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(idx) = requested {
+                    match preview(&folder, idx) {
+                        Ok(item) => {
+                            let _ = send.send(Update::Preview(item, false));
+                        }
+                        Err(error) => state.status = error,
+                    }
+                }
                 let export = match result {
                     Ok((status, file)) => {
                         if state.status.is_empty() {
@@ -410,6 +655,7 @@ impl AutomaticManga {
                     pause,
                     generation,
                     receive,
+                    deferred: None,
                 })
             }
             Err(error) => self.state.status = error.to_string(),
@@ -489,7 +735,7 @@ fn process(
     let file_error = |error: std::io::Error| error.to_string();
     let project_path = folder.join("pages.sqlite3");
     match work {
-        Work::Inspect => Ok((String::new(), None)),
+        Work::Inspect | Work::Preview(_) => Ok((String::new(), None)),
         Work::Reset => {
             let plan = load_plan(folder)?.ok_or("没有可清空的漫画项目")?;
             Job::open(&project_path, plan)
@@ -498,7 +744,7 @@ fn process(
             std::fs::remove_file(folder.join("plan.json")).map_err(file_error)?;
             Ok(("已清空项目".into(), None))
         }
-        Work::Generate { plan, service } => {
+        Work::Generate { plan, service, .. } => {
             let plan = if let Some(existing) = load_plan(folder)? {
                 existing
             } else {
@@ -609,4 +855,47 @@ fn inspect(folder: &Path) -> Result<State, String> {
         progress: Some(progress),
         status: String::new(),
     })
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    fn page(index: usize) -> Preview {
+        Preview {
+            source: "云港".into(),
+            cast: None,
+            index,
+            chapter: 0,
+            image: None,
+            captions: vec![format!("台词 {index}")],
+        }
+    }
+
+    #[test]
+    fn next_storyboard_waits_for_the_previous_voice_and_pauses_when_hidden() {
+        let ctx = egui::Context::default();
+        let mut manga = AutomaticManga::new(Path::new("."));
+        let (send, receive) = bounded(3);
+        let pause = Arc::new(AtomicBool::new(false));
+        manga.task = Some(Task {
+            pause: Arc::clone(&pause),
+            generation: true,
+            receive,
+            deferred: None,
+        });
+        send.send(Update::Preview(page(0), false)).unwrap();
+        send.send(Update::Preview(page(1), true)).unwrap();
+        manga.poll(&ctx, true, true, true);
+        assert_eq!(manga.captions, ["台词 0"]);
+        assert!(!manga.fresh);
+        manga.poll(&ctx, true, true, false);
+        assert_eq!(manga.captions, ["台词 1"]);
+        assert!(manga.fresh);
+        send.send(Update::Preview(page(2), true)).unwrap();
+        manga.poll(&ctx, true, false, true);
+        assert!(pause.load(Ordering::Acquire));
+        assert!(!manga.fresh);
+        drop(send);
+    }
 }

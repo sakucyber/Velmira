@@ -72,13 +72,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev libx11-dev libwayland-dev
+          sudo apt-get install -y libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev libx11-dev libwayland-dev libasound2-dev
       - name: Install Linux i686 compiler and desktop libraries
         if: matrix.target == 'i686-unknown-linux-gnu'
         run: |
           sudo dpkg --add-architecture i386
           sudo apt-get update
-          sudo apt-get install -y gcc-multilib libgl1-mesa-dev:i386 libegl1-mesa-dev:i386 libxkbcommon-dev:i386 libx11-dev:i386 libwayland-dev:i386
+          sudo apt-get install -y gcc-multilib libgl1-mesa-dev:i386 libegl1-mesa-dev:i386 libxkbcommon-dev:i386 libx11-dev:i386 libwayland-dev:i386 libasound2-dev:i386
           printf '%s\n' 'PKG_CONFIG_LIBDIR_i686_unknown_linux_gnu=/usr/lib/i386-linux-gnu/pkgconfig:/usr/share/pkgconfig' >> "$GITHUB_ENV"
       - name: Compile Windows executable
         if: runner.os == 'Windows'

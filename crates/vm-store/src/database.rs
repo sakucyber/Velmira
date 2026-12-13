@@ -5,7 +5,7 @@ use vm_core::{BookFormat, BookSummary, Chapter, ImportedText, Loc, TxtEncoding};
 
 use crate::{covers, Error, ReadingStatus, Result, SearchHit, ShelfFilter, ShelfSort, ShelfStatus};
 
-const SCHEMA_VERSION: u32 = 7;
+const SCHEMA_VERSION: u32 = 8;
 const SHELF_PAGE: u32 = 60;
 const MAX_SHELF_QUERY_BYTES: usize = 1024;
 const MAX_TITLE_BYTES: usize = 4096;
@@ -21,7 +21,10 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
     let mut db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(
-        "PRAGMA foreign_keys = OFF;
+        // A new library uses larger pages for packed bodies. Never rewrite
+        // existing libraries to change their page size.
+        "PRAGMA page_size = 32768;
+         PRAGMA foreign_keys = OFF;
          PRAGMA trusted_schema = OFF;
          PRAGMA synchronous = NORMAL;
          PRAGMA cache_size = -4096;
@@ -68,6 +71,9 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
                 "library migration broke a foreign key".into(),
             ));
         }
+    }
+    if version < 8 {
+        schema.execute_batch(include_str!("../migrations/0008_packed_txt.sql"))?;
         schema.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     schema.commit()?;
@@ -208,6 +214,16 @@ pub(super) fn summary(db: &Connection, book_id: &str) -> Result<BookSummary> {
 }
 
 pub(super) fn toc(db: &Connection, book_id: &str, count: u32) -> Result<Vec<String>> {
+    // Generated labels are recoverable by ordinal. No need to touch thousands
+    // of overflow pages or allocate a second copy of the full directory.
+    if crate::packed::contains(db, book_id)?
+        && (count > 100_000
+            || db
+                .prepare_cached("SELECT 1 FROM meta WHERE key='numbered:' || ?1 AND value='1'")?
+                .exists([book_id])?)
+    {
+        return Ok(Vec::new());
+    }
     let mut stmt =
         db.prepare_cached("SELECT idx, title FROM chapter WHERE book_id = ?1 ORDER BY idx")?;
     let mut rows = stmt.query([book_id])?;
@@ -246,6 +262,12 @@ pub(super) fn chapter(db: &Connection, book_id: &str, idx: u32) -> Result<Chapte
         ));
     }
     let prose = std::str::from_utf8(&body).map_err(|error| Error::Invalid(error.to_string()))?;
+    if crate::packed::contains(db, book_id)? {
+        return Ok(Chapter {
+            title,
+            paragraphs: prose.lines().map(str::to_owned).collect(),
+        });
+    }
     let mut stmt = db.prepare_cached(
         "SELECT idx, byte_off, byte_len FROM paragraph
          WHERE book_id = ?1 AND chapter = ?2 ORDER BY idx",
@@ -335,7 +357,7 @@ pub(super) fn restore_reimport(db: &Connection, book_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn encoding_name(encoding: TxtEncoding) -> &'static str {
+pub(super) fn encoding_name(encoding: TxtEncoding) -> &'static str {
     match encoding {
         TxtEncoding::Utf8 => "utf-8",
         TxtEncoding::Utf16Le => "utf-16le",
@@ -345,6 +367,19 @@ fn encoding_name(encoding: TxtEncoding) -> &'static str {
 }
 
 pub(super) fn text_id(book: &ImportedText, format: BookFormat) -> String {
+    let mut hash = text_hash(&book.title, book.chapters.len() as u64, format);
+    for chapter in &book.chapters {
+        hash_chapter(&mut hash, chapter);
+    }
+    hash.finalize().to_hex().to_string()
+}
+
+fn hash_field(hash: &mut blake3::Hasher, field: &str) {
+    hash.update(&(field.len() as u64).to_le_bytes());
+    hash.update(field.as_bytes());
+}
+
+pub(super) fn text_hash(title: &str, chapters: u64, format: BookFormat) -> blake3::Hasher {
     // Keep the existing TXT identity stable across schema upgrades.
     let domain = match format {
         BookFormat::Txt => "Velmira v1 normalized TXT book identity",
@@ -353,20 +388,17 @@ pub(super) fn text_id(book: &ImportedText, format: BookFormat) -> String {
         BookFormat::Cbz => unreachable!("comics are not imported as text"),
     };
     let mut hash = blake3::Hasher::new_derive_key(domain);
-    fn hash_field(hash: &mut blake3::Hasher, field: &str) {
-        hash.update(&(field.len() as u64).to_le_bytes());
-        hash.update(field.as_bytes());
+    hash_field(&mut hash, title);
+    hash.update(&chapters.to_le_bytes());
+    hash
+}
+
+pub(super) fn hash_chapter(hash: &mut blake3::Hasher, chapter: &vm_core::ImportedChapter) {
+    hash_field(hash, &chapter.title);
+    hash.update(&(chapter.paragraphs.len() as u64).to_le_bytes());
+    for para in &chapter.paragraphs {
+        hash_field(hash, para);
     }
-    hash_field(&mut hash, &book.title);
-    hash.update(&(book.chapters.len() as u64).to_le_bytes());
-    for chapter in &book.chapters {
-        hash_field(&mut hash, &chapter.title);
-        hash.update(&(chapter.paragraphs.len() as u64).to_le_bytes());
-        for para in &chapter.paragraphs {
-            hash_field(&mut hash, para);
-        }
-    }
-    hash.finalize().to_hex().to_string()
 }
 
 pub(super) fn insert_chapter(
@@ -418,12 +450,26 @@ pub(super) fn insert_chapter(
 }
 
 pub(super) fn paragraph_len(db: &Connection, book_id: &str, loc: &Loc) -> Result<Option<u32>> {
-    Ok(db
+    let existing = db
         .prepare_cached(
             "SELECT char_len FROM paragraph WHERE book_id = ?1 AND chapter = ?2 AND idx = ?3",
         )?
         .query_row(params![book_id, loc.chapter, loc.para], |row| row.get(0))
-        .optional()?)
+        .optional()?;
+    if existing.is_some() || !crate::packed::contains(db, book_id)? {
+        return Ok(existing);
+    }
+    crate::packed::paragraph(db, book_id, loc, false)
+}
+
+/// Materialize a foreign key target only when an annotation or bookmark
+/// actually refers to this paragraph. Call within the same write transaction.
+pub(super) fn mark_paragraph(db: &Connection, book_id: &str, loc: &Loc) -> Result<Option<u32>> {
+    if crate::packed::contains(db, book_id)? {
+        crate::packed::paragraph(db, book_id, loc, true)
+    } else {
+        paragraph_len(db, book_id, loc)
+    }
 }
 
 pub(super) fn valid_progress(db: &Connection, book_id: &str, loc: &Loc) -> Result<bool> {
@@ -467,6 +513,17 @@ pub(super) fn search(
     query: &str,
     limit: u32,
 ) -> Result<Vec<SearchHit>> {
+    search_until(db, book_id, chapter, query, limit, || false)
+}
+
+pub(super) fn search_until(
+    db: &Connection,
+    book_id: &str,
+    chapter: Option<u32>,
+    query: &str,
+    limit: u32,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<SearchHit>> {
     let query = query.trim();
     let len = query.chars().count();
     if len == 0 || limit == 0 {
@@ -483,6 +540,9 @@ pub(super) fn search(
         ));
     }
     let limit = limit.min(200);
+    if crate::packed::contains(db, book_id)? {
+        return crate::packed::search(db, book_id, chapter, query, limit, cancelled);
+    }
     let (sql, pattern) = if len >= 3 {
         (
             "SELECT chapter, para, body FROM paragraph_fts
@@ -516,7 +576,7 @@ pub(super) fn search(
     Ok(hits)
 }
 
-fn excerpt(paragraph: &str, query: &str) -> (u32, String) {
+pub(super) fn excerpt(paragraph: &str, query: &str) -> (u32, String) {
     // FTS5 folds case. Track scalar offsets in the original paragraph so
     // byte lengths and multibyte case mappings cannot change saved positions.
     let start = paragraph

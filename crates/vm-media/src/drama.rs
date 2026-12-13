@@ -1,5 +1,6 @@
 //! Exports a sequence of illustrated shots as a vertical motion comic.
 
+mod budget;
 mod captions;
 mod speech;
 mod wav;
@@ -10,6 +11,7 @@ use std::{
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use ab_glyph::FontRef;
@@ -38,6 +40,10 @@ pub struct DramaShot<'a> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DramaExportError {
+    #[error("导出已取消")]
+    Cancelled,
+    #[error("内存余量不足，导出已停止。请关闭其他创作任务后重试。")]
+    MemoryBudget,
     #[error("漫剧需要 1 至 {MAX_SHOTS} 个镜头")]
     ShotCount,
     #[error("第 {shot} 个镜头的时长必须为 1 至 60 秒")]
@@ -110,9 +116,41 @@ pub fn export_mp4(
     shots: &[DramaShot<'_>],
     subtitle_font: &[u8],
     output: &Path,
-    mut progress: impl FnMut(usize, usize),
+    progress: impl FnMut(usize, usize),
 ) -> Result<(), DramaExportError> {
+    export_mp4_cancellable(
+        shots,
+        subtitle_font,
+        output,
+        progress,
+        &AtomicBool::new(false),
+    )
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), DramaExportError> {
+    if cancel.load(Ordering::Acquire) {
+        Err(DramaExportError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Interrupts the current encoder and discards the temporary export on cancellation.
+pub fn export_mp4_cancellable(
+    shots: &[DramaShot<'_>],
+    subtitle_font: &[u8],
+    output: &Path,
+    mut progress: impl FnMut(usize, usize),
+    cancel: &AtomicBool,
+) -> Result<(), DramaExportError> {
+    check_cancel(cancel)?;
     validate_shots(shots)?;
+    static EXPORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _slot = match EXPORT.try_lock() {
+        Ok(slot) => slot,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Err(DramaExportError::MemoryBudget),
+    };
     let font = if shots.iter().any(|shot| !shot.subtitle.trim().is_empty()) {
         Some(FontRef::try_from_slice(subtitle_font).map_err(|_| DramaExportError::SubtitleFont)?)
     } else {
@@ -131,7 +169,16 @@ pub fn export_mp4(
     progress(0, shots.len());
     for (index, shot) in shots.iter().enumerate() {
         let filename = format!("shot-{index:03}.ts");
-        render_shot(folder, *shot, font.as_ref(), index, shots.len(), &filename)?;
+        check_cancel(cancel)?;
+        render_shot(
+            folder,
+            *shot,
+            font.as_ref(),
+            index,
+            shots.len(),
+            &filename,
+            cancel,
+        )?;
         writeln!(playlist, "file '{filename}'")?;
         progress(index + 1, shots.len());
     }
@@ -157,7 +204,8 @@ pub fn export_mp4(
         "mp4",
         "result.mp4",
     ]);
-    run_ffmpeg(command, "合成视频")?;
+    run_ffmpeg(command, "合成视频", cancel)?;
+    check_cancel(cancel)?;
     fs::rename(folder.join("result.mp4"), output)?;
     Ok(())
 }
@@ -184,6 +232,7 @@ fn render_shot(
     index: usize,
     total: usize,
     filename: &str,
+    cancel: &AtomicBool,
 ) -> Result<(), DramaExportError> {
     let bytes = read_shot_image(shot.image).map_err(|source| DramaExportError::ShotImageFile {
         shot: index + 1,
@@ -194,12 +243,15 @@ fn render_shot(
             shot: index + 1,
             source,
         })?;
+    drop(bytes);
     let background = image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.pixels)
         .ok_or(DramaExportError::ShotImage {
             shot: index + 1,
             source: crate::MediaError::InvalidBuffer,
         })?;
     background.save(folder.join("picture.png"))?;
+    drop(background);
+    check_cancel(cancel)?;
 
     let mut duration_ms = shot.duration_ms;
     if let Some(path) = shot.narration {
@@ -224,7 +276,9 @@ fn render_shot(
         captions::write_pages(folder, font, shot.subtitle)
     })?;
     let mut command = ffmpeg_command();
-    command.current_dir(folder).args(["-i", "picture.png"]);
+    command
+        .current_dir(folder)
+        .args(["-threads", "1", "-i", "picture.png"]);
     for page in 0..overlays {
         command.args(["-i", &format!("captions-{page}.png")]);
     }
@@ -244,8 +298,15 @@ fn render_shot(
             "aresample=48000,apad",
             "-c:v",
             "libx264",
+            // Keep encoder and look-ahead buffers small even on many-core CPUs.
+            "-threads",
+            "1",
             "-preset",
             "veryfast",
+            "-tune",
+            "zerolatency",
+            "-x264-params",
+            "ref=1:rc-lookahead=0",
             "-crf",
             "22",
             "-c:a",
@@ -260,7 +321,7 @@ fn render_shot(
             "mpegts",
             filename,
         ]);
-    run_ffmpeg(command, &format!("渲染镜头 {}", index + 1))
+    run_ffmpeg(command, &format!("渲染镜头 {}", index + 1), cancel)
 }
 
 fn read_shot_image(path: &Path) -> io::Result<Vec<u8>> {
@@ -278,12 +339,12 @@ fn shot_filter(index: usize, total: usize, frames: u32, overlays: usize) -> Stri
     } else {
         format!("1.07-0.07*on/{range}")
     };
-    // Oversampling keeps the zoom coordinates stable when the camera moves by less
-    // than one output pixel between frames.
-    let width = WIDTH * 2;
-    let height = HEIGHT * 2;
+    // Crop before scaling. A panorama must not create an enormous intermediate
+    // surface. Modest oversampling keeps subpixel camera moves smooth.
+    let width = WIDTH * 3 / 2;
+    let height = HEIGHT * 3 / 2;
     let mut filter = format!(
-        "[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,\
+        "[0:v]crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale={width}:{height},setsar=1,\
          zoompan=z='{zoom}':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}[shot0]"
     );
     for page in 0..overlays {
@@ -325,19 +386,58 @@ fn hide_console(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
-fn run_ffmpeg(mut command: Command, step: &str) -> Result<(), DramaExportError> {
-    let output = command.output().map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            DramaExportError::FfmpegUnavailable
-        } else {
-            DramaExportError::Io(error)
+fn run_ffmpeg(
+    mut command: Command,
+    step: &str,
+    cancel: &AtomicBool,
+) -> Result<(), DramaExportError> {
+    check_cancel(cancel)?;
+    // A temporary file avoids blocking on a full pipe when the encoder emits
+    // a long diagnostic and keeps the in-memory error message small.
+    if !budget::fits(None) {
+        return Err(DramaExportError::MemoryBudget);
+    }
+    let mut errors = tempfile::tempfile()?;
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(errors.try_clone()?)
+        .spawn()
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                DramaExportError::FfmpegUnavailable
+            } else {
+                DramaExportError::Io(error)
+            }
+        })?;
+    let status = loop {
+        let stopped = cancel.load(Ordering::Acquire);
+        if stopped || !budget::fits(Some(&child)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(if stopped {
+                DramaExportError::Cancelled
+            } else {
+                DramaExportError::MemoryBudget
+            });
         }
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
+        }
+    };
+    if !status.success() {
+        errors.rewind()?;
+        let mut bytes = Vec::new();
+        errors.take(3200).read_to_end(&mut bytes)?;
+        let stderr = String::from_utf8_lossy(&bytes);
         let stderr = stderr.trim();
         let message = if stderr.is_empty() {
-            output.status.to_string()
+            status.to_string()
         } else {
             stderr.chars().take(800).collect()
         };

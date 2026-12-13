@@ -1,5 +1,7 @@
 #![cfg(target_os = "android")]
 
+#[path = "../../desktop/src/audio.rs"]
+mod audio;
 #[path = "../../desktop/src/chapter_analysis.rs"]
 mod chapter_analysis;
 #[path = "../../desktop/src/comic.rs"]
@@ -8,6 +10,8 @@ mod comic;
 mod covers;
 #[path = "../../desktop/src/icons.rs"]
 mod icons;
+#[path = "../../desktop/src/insights.rs"]
+mod insights;
 #[path = "../../desktop/src/model_settings.rs"]
 mod model_settings;
 #[path = "../../desktop/src/opening.rs"]
@@ -29,6 +33,8 @@ mod ui;
 #[path = "../../desktop/src/workers.rs"]
 mod workers;
 
+#[path = "../../desktop/src/adaptation.rs"]
+mod adaptation;
 mod automatic_manga;
 mod mobile;
 mod mobile_ui;

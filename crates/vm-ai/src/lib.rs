@@ -11,6 +11,7 @@ use serde_json::json;
 use zip::write::SimpleFileOptions;
 
 pub mod analysis;
+pub mod cast;
 pub mod drama;
 pub mod manga;
 pub mod pool;
@@ -232,14 +233,16 @@ struct Message {
 }
 
 #[derive(Deserialize)]
-struct ImageResponse {
-    data: Vec<EncodedImage>,
+struct ImageResponse<'a> {
+    #[serde(borrow)]
+    data: Vec<EncodedImage<'a>>,
     usage: Option<pool::Usage>,
 }
 
 #[derive(Deserialize)]
-struct EncodedImage {
-    b64_json: String,
+struct EncodedImage<'a> {
+    #[serde(borrow)]
+    b64_json: std::borrow::Cow<'a, str>,
 }
 
 pub struct ComicPage {
@@ -534,12 +537,16 @@ impl Provider {
                 &expanded
             };
             let body = image_request_body(model, prompt, format);
-            let result: ImageResponse =
-                self.post("images/generations", body, MAX_IMAGE_RESPONSE, timeout)?;
+            // Borrow the base64 field directly from the response to avoid a
+            // second copy of the full image while decoding.
+            let response = self.post_response("images/generations", body, timeout)?;
+            let bytes = response_bytes(response, MAX_IMAGE_RESPONSE)?;
+            let result: ImageResponse<'_> =
+                serde_json::from_slice(&bytes).map_err(|_| Error::Response)?;
             let encoded = result.data.into_iter().next().ok_or(Error::Image)?;
             (
                 STANDARD
-                    .decode(encoded.b64_json)
+                    .decode(encoded.b64_json.as_bytes())
                     .map_err(|_| Error::Image)?,
                 result.usage,
             )
@@ -650,7 +657,8 @@ fn response_bytes(response: Response, limit: usize) -> Result<Vec<u8>, Error> {
     {
         return Err(Error::ResponseTooLarge);
     }
-    let mut bytes = Vec::new();
+    let predicted = response.content_length().unwrap_or(0).min(limit as u64) as usize;
+    let mut bytes = Vec::with_capacity(predicted.saturating_add(1));
     response
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)

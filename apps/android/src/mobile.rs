@@ -18,7 +18,7 @@ use crate::{
     chapter_analysis::Analysis,
     comic::Comic,
     covers::ShelfCovers,
-    mobile_ui::{self, Detent, BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT},
+    mobile_ui::{self, BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT},
     models::Models,
     opening::{self, Opening, Returning},
     peer_sync::PeerSync,
@@ -47,7 +47,6 @@ enum Drawer {
     WebSearch,
     Network,
     Manga,
-    AutomaticManga,
     ChapterAnalysis,
     Plugins,
 }
@@ -75,9 +74,12 @@ pub(crate) struct Library {
     data_dir: PathBuf,
     store: Store,
     reader: Reader,
+    insights: crate::insights::Insights,
+    adaptation: crate::adaptation::Adaptation,
     comic: Comic,
     covers: ShelfCovers,
     preferences: SavedPreferences,
+    guide: crate::ui::Guide,
     night: bool,
     ready: bool,
     books: Vec<BookSummary>,
@@ -91,12 +93,12 @@ pub(crate) struct Library {
     picking: bool,
     parsing: Option<Receiver<ParsedBook>>,
     importing: Option<PathBuf>,
+    import_progress: Option<u8>,
     generated_comic: Option<tempfile::TempPath>,
     notice: Option<String>,
     drawer: Option<Drawer>,
-    drawn_drawer: Option<Drawer>,
+    confirm_import: Option<String>,
     drawer_parent: Option<Drawer>,
-    sheet_detent: Detent,
     controls: bool,
     handles_back: bool,
     dark_bar_icons: Option<bool>,
@@ -145,6 +147,8 @@ impl Library {
         reader.apply_layout(prefs.line_spacing, prefs.page_width);
         reader.set_page_style(prefs.page_style);
         Ok(Self {
+            insights: crate::insights::Insights::new(data_dir, android.clone()),
+            adaptation: crate::adaptation::Adaptation::new(data_dir),
             android,
             data_dir: data_dir.to_owned(),
             store,
@@ -152,6 +156,7 @@ impl Library {
             comic: Comic::spawn(ctx.clone())?,
             covers: ShelfCovers::spawn(ctx)?,
             preferences,
+            guide: crate::ui::Guide::new(prefs.guide_done),
             night: prefs.night,
             ready: false,
             books: Vec::new(),
@@ -165,12 +170,12 @@ impl Library {
             picking: false,
             parsing: None,
             importing: None,
+            import_progress: None,
             generated_comic: None,
             notice: None,
             drawer: None,
-            drawn_drawer: None,
+            confirm_import: None,
             drawer_parent: None,
-            sheet_detent: Detent::Half,
             controls: false,
             handles_back: false,
             dark_bar_icons: None,
@@ -260,13 +265,44 @@ impl Library {
         }
     }
 
+    fn decide_import(&mut self, accept: bool) {
+        match saf::decide_import(&self.android, accept) {
+            Ok(()) => self.confirm_import = None,
+            Err(error) => self.notice = Some(error),
+        }
+    }
+
+    fn import_page(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui.visuals().dark_mode);
+        egui::ScrollArea::vertical().id_salt("import-confirmation").show(ui, |ui| {
+            ui.add_space(8.0);
+            ui.heading("导入大文本");
+            ui.add_space(14.0);
+            ui.label(RichText::new(self.confirm_import.as_deref().unwrap_or_default()).strong().color(p.ink));
+            ui.separator();
+            ui.label("继续后，应用会复制这本书，分段压缩并保存到本机。阅读时只加载当前部分，原文件会保留。");
+            ui.add_space(8.0);
+            ui.weak("导入需要一些时间，请为书库和临时文件留出存储空间。");
+            if let Some(error) = &self.notice {
+                ui.colored_label(p.danger, error);
+            }
+            ui.add_space(16.0);
+            if mobile_ui::list_row(ui, "accept", "继续导入", p.on_accent, p.accent).clicked() {
+                self.decide_import(true);
+            } else if mobile_ui::list_row(ui, "cancel", "取消", p.ink, p.surface2).clicked() {
+                self.decide_import(false);
+            }
+        });
+    }
+
     fn poll_import(&mut self, ctx: &egui::Context) {
-        if self.picking {
+        if self.picking && self.confirm_import.is_none() {
             match saf::take(&self.android) {
                 Ok(None) => ctx.request_repaint_after(Duration::from_millis(80)),
                 Ok(Some(outcome)) => {
-                    self.picking = false;
+                    self.picking = matches!(&outcome, ImportOutcome::Confirm(_));
                     match outcome {
+                        ImportOutcome::Confirm(prompt) => self.confirm_import = Some(prompt),
                         ImportOutcome::File(path) => self.parse_import(ctx, path),
                         ImportOutcome::Cancelled => {}
                         ImportOutcome::Error(error) => self.notice = Some(error),
@@ -283,7 +319,10 @@ impl Library {
                 Ok((path, result)) => {
                     self.parsing = None;
                     let sent = match result {
-                        Ok(ImportBook::Text(book)) => self.send(Command::InsertBook { book }),
+                        Ok(ImportBook::Text { path, bytes }) => {
+                            self.import_progress = (bytes > 0).then_some(0);
+                            self.send(Command::ImportTxt { path })
+                        }
                         Ok(ImportBook::Epub(path)) => self.send(Command::ImportEpub { path }),
                         Ok(ImportBook::Fb2(path)) => self.send(Command::ImportFb2 { path }),
                         Ok(ImportBook::Comic(path)) => self.send(Command::ImportCbz { path }),
@@ -374,7 +413,9 @@ impl Library {
                 size: CoverSize::Shelf,
                 bytes,
             } => self.covers.loaded(book_id, bytes),
+            Event::ImportProgress(percent) => self.import_progress = Some(percent),
             Event::BookInserted { book, .. } => {
+                self.import_progress = None;
                 if let Some(path) = self.importing.take() {
                     if self.generated_comic.is_none() {
                         saf::remove_import(&path);
@@ -382,10 +423,12 @@ impl Library {
                 }
                 self.generated_comic = None;
                 self.list_shelf(0);
-                if self.drawer == Some(Drawer::AutomaticManga) {
-                    self.dismiss_drawer();
-                }
                 self.open(book.id, None);
+                if book.format == BookFormat::Txt {
+                    if let Some(opening) = &mut self.opening {
+                        opening.immediate = true;
+                    }
+                }
             }
             Event::BookOpened {
                 book,
@@ -420,6 +463,7 @@ impl Library {
                 if let Some(opening) = &mut self.opening {
                     opening.loaded = true;
                 }
+                self.adaptation.close(&mut self.insights);
                 self.reader.close();
                 self.recent = Some(book.clone());
                 self.comic.open(book, page);
@@ -510,6 +554,7 @@ impl Library {
                 match operation {
                     "open_book" => self.close_reader(),
                     "insert_book" => {
+                        self.import_progress = None;
                         if let Some(path) = self.importing.take() {
                             if self.generated_comic.is_none() {
                                 saf::remove_import(&path);
@@ -534,12 +579,12 @@ impl Library {
     fn close_reader(&mut self) {
         self.opening = None;
         self.returning = None;
+        self.adaptation.close(&mut self.insights);
         self.reader.close();
         self.models.book_context(None);
         self.comic.close();
         self.drawer = None;
         self.drawer_parent = None;
-        self.drawn_drawer = None;
         self.controls = false;
         self.mark = None;
         self.notice = None;
@@ -595,8 +640,22 @@ impl Library {
         }
         ui.add_space(12.0);
         if importing {
-            ui.spinner();
-            ui.label(RichText::new("正在导入书籍…").color(p.success));
+            if let Some(percent) = self.import_progress {
+                let state = if percent < 60 {
+                    "正在分析文本"
+                } else {
+                    "正在保存到书库"
+                };
+                ui.add(
+                    egui::ProgressBar::new(f32::from(percent) / 100.0)
+                        .text(format!("{state}  {percent}%")),
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("正在导入书籍…").color(p.success));
+                });
+            }
         }
         ui.horizontal_wrapped(|ui| {
             let search = if self.shelf_filter.query.is_empty() {
@@ -627,26 +686,14 @@ impl Library {
         {
             if let Some(book) = self.recent.as_ref() {
                 if let Some(loc) = book.progress {
-                    let unit = if book.format == BookFormat::Cbz {
-                        "页"
-                    } else {
-                        "章"
-                    };
-                    let detail = format!(
-                        "第 {} {} · 共 {} {}",
-                        loc.chapter + 1,
-                        unit,
-                        book.chapter_count,
-                        unit
-                    );
-                    let response = mobile_ui::resume_card(ui, p, &book.title, &detail);
+                    let response = crate::ui::continue_reading(ui, p, book, loc, true);
                     if response.clicked() {
                         self.open(book.id.clone(), Some(response.rect));
                     }
                 }
             }
         }
-        if self.books.is_empty() {
+        if self.books.is_empty() && !importing {
             let (title, message) = if self.listing || !self.ready {
                 ("正在打开书库", "正在读取本地书籍…")
             } else if self.shelf_filter.status == ShelfStatus::Removed {
@@ -847,9 +894,6 @@ impl Library {
                     .or_else(|| self.reader.current_paragraph()),
             );
         }
-        if self.drawer != Some(tab) {
-            self.sheet_detent = Detent::Half;
-        }
         self.drawer = Some(tab);
         self.drawer_parent = None;
     }
@@ -961,131 +1005,101 @@ impl Library {
         }
     }
 
-    fn drawer(&mut self, ctx: &egui::Context, safe: egui::Rect) {
-        let active = self.drawer.is_some();
-        let progress = ctx.animate_bool_with_time_and_easing(
-            egui::Id::new("reader-sheet-motion"),
-            active,
-            0.23,
-            egui::emath::easing::cubic_out,
-        );
-        if active || progress == 0.0 {
-            self.drawn_drawer = self.drawer;
-        }
-        let Some(tab) = self.drawn_drawer else {
-            return;
-        };
-        let night = self.reader_chrome_is_dark();
-        let p = theme::palette(night);
-        let tokens = theme::Tokens::android(1.0);
-        let response = mobile_ui::sheet(
-            ctx,
-            safe,
-            progress,
-            active,
-            theme::visuals_with_tokens(night, tokens),
-            tokens,
-            self.sheet_detent,
-            |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                let tabs = self.reader.is_open()
-                    && matches!(
-                        tab,
-                        Drawer::Contents | Drawer::Bookmarks | Drawer::Search | Drawer::Settings
-                    );
-                let mut close = false;
-                ui.horizontal(|ui| {
-                    if tabs {
-                        ui.spacing_mut().button_padding.x = 3.0;
-                        let width = ((ui.available_width() - 4.0 * ui.spacing().item_spacing.x)
-                            / 5.0)
-                            .max(1.0);
-                        for (candidate, title) in [
-                            (Drawer::Contents, "目录"),
-                            (Drawer::Bookmarks, "书签"),
-                            (Drawer::Search, "搜索"),
-                            (Drawer::Settings, "设置"),
-                        ] {
-                            let active = candidate == tab;
-                            let text = RichText::new(title).size(14.0).color(if active {
-                                p.accent
-                            } else {
-                                p.ink
-                            });
-                            let button = if active {
-                                egui::Button::new(text.strong())
-                                    .fill(p.accent_weak)
-                                    .stroke(egui::Stroke::NONE)
-                            } else {
-                                egui::Button::new(text).frame(false)
-                            };
-                            if ui.add_sized([width, 46.0], button).clicked() {
-                                self.set_drawer(candidate);
-                            }
-                        }
-                        close = ui
-                            .add_sized(
-                                [width, 46.0],
-                                egui::Button::new(RichText::new("完成").size(14.0).color(p.accent))
-                                    .frame(false),
-                            )
-                            .clicked();
+    fn drawer(&mut self, ui: &mut egui::Ui, tab: Drawer) {
+        let p = theme::palette(ui.visuals().dark_mode);
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        let tabs = self.reader.is_open()
+            && matches!(
+                tab,
+                Drawer::Contents | Drawer::Bookmarks | Drawer::Search | Drawer::Settings
+            );
+        let mut close = false;
+        ui.horizontal(|ui| {
+            if tabs {
+                ui.spacing_mut().button_padding.x = 3.0;
+                let width =
+                    ((ui.available_width() - 4.0 * ui.spacing().item_spacing.x) / 5.0).max(1.0);
+                for (candidate, title) in [
+                    (Drawer::Contents, "目录"),
+                    (Drawer::Bookmarks, "书签"),
+                    (Drawer::Search, "搜索"),
+                    (Drawer::Settings, "设置"),
+                ] {
+                    let active = candidate == tab;
+                    let text = RichText::new(title).size(14.0).color(if active {
+                        p.accent
                     } else {
-                        let title = match tab {
-                            Drawer::Models => "模型与连接",
-                            Drawer::Assistant => "阅读 AI",
-                            Drawer::Annotation => "批注",
-                            Drawer::Marks => "本章批注与高亮",
-                            Drawer::ShelfFilters => "筛选与排序",
-                            Drawer::ManageBook => "书籍管理",
-                            Drawer::Prompt => "提示词",
-                            Drawer::Memory => "长期记忆",
-                            Drawer::Translation => "翻译服务",
-                            Drawer::WebSearch => "联网搜索",
-                            Drawer::Network => "局域网同步",
-                            Drawer::Manga => "漫画与画风",
-                            Drawer::AutomaticManga => "自动漫画项目",
-                            Drawer::ChapterAnalysis => "章节分析",
-                            Drawer::Plugins => "插件",
-                            _ => "设置",
-                        };
-                        ui.label(RichText::new(title).size(21.0).strong().color(p.ink));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let label = if self.drawer_parent.is_some() {
-                                "返回"
-                            } else {
-                                "完成"
-                            };
-                            close = ui
-                                .add_sized(
-                                    [64.0, 46.0],
-                                    egui::Button::new(RichText::new(label).color(p.accent))
-                                        .frame(false),
-                                )
-                                .clicked();
-                        });
+                        p.ink
+                    });
+                    let button = if active {
+                        egui::Button::new(text.strong())
+                            .fill(p.accent_weak)
+                            .stroke(egui::Stroke::NONE)
+                    } else {
+                        egui::Button::new(text).frame(false)
+                    };
+                    if ui.add_sized([width, 46.0], button).clicked() {
+                        self.set_drawer(candidate);
                     }
-                });
-                ui.separator();
-                if tab == Drawer::Contents {
-                    self.contents(ui);
-                } else if tab == Drawer::Marks {
-                    self.marks(ui);
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("drawer-body", tab, self.reader.is_open()))
-                        .max_height(ui.available_height().max(0.0))
-                        .min_scrolled_height(0.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| self.drawer_content(ui, tab));
                 }
-                close
-            },
-        );
-        if self.drawer == Some(tab) {
-            self.sheet_detent = response.detent;
+                close = ui
+                    .add_sized(
+                        [width, 46.0],
+                        egui::Button::new(RichText::new("完成").size(14.0).color(p.accent))
+                            .frame(false),
+                    )
+                    .clicked();
+            } else {
+                let title = match tab {
+                    Drawer::Models => "模型与连接",
+                    Drawer::Assistant => "阅读 AI",
+                    Drawer::Annotation => "批注",
+                    Drawer::Marks => "本章批注与高亮",
+                    Drawer::ShelfFilters => "筛选与排序",
+                    Drawer::ManageBook => "书籍管理",
+                    Drawer::Prompt => "提示词",
+                    Drawer::Memory => "长期记忆",
+                    Drawer::Translation => "翻译服务",
+                    Drawer::WebSearch => "联网搜索",
+                    Drawer::Network => "局域网同步",
+                    Drawer::Manga => "漫画与画风",
+                    Drawer::ChapterAnalysis => "章节分析",
+                    Drawer::Plugins => "插件",
+                    _ => "设置",
+                };
+                ui.label(RichText::new(title).size(21.0).strong().color(p.ink));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if self.drawer_parent.is_some() {
+                        "返回"
+                    } else {
+                        "完成"
+                    };
+                    close = ui
+                        .add_sized(
+                            [64.0, 46.0],
+                            egui::Button::new(RichText::new(label).color(p.accent)).frame(false),
+                        )
+                        .clicked();
+                });
+            }
+        });
+        ui.separator();
+        if let Some(message) = &self.notice {
+            ui.colored_label(p.danger, message);
         }
-        if response.close {
+        if tab == Drawer::Contents {
+            self.contents(ui);
+        } else if tab == Drawer::Marks {
+            self.marks(ui);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt(("drawer-body", tab, self.reader.is_open()))
+                .max_height(ui.available_height().max(0.0))
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.drawer_content(ui, tab));
+        }
+        if close && self.drawer == Some(tab) {
             self.dismiss_drawer();
         }
     }
@@ -1100,16 +1114,11 @@ impl Library {
         if mobile_ui::list_row(ui, "filter", label, p.muted, p.surface2).clicked() {
             self.edit_field(Field::Contents);
         }
-        let query = self.filter.trim().to_lowercase();
-        let toc = self.reader.toc();
         let current = self.reader.chapter_index() as usize;
-        let filtered = (!query.is_empty()).then(|| {
-            toc.iter()
-                .enumerate()
-                .filter_map(|(index, title)| title.to_lowercase().contains(&query).then_some(index))
-                .collect::<Vec<_>>()
-        });
-        let count = filtered.as_ref().map_or(toc.len(), Vec::len);
+        let filtered = self.reader.matching_chapters(&self.filter);
+        let count = filtered
+            .as_ref()
+            .map_or(self.reader.chapter_count(), Vec::len);
         let mut jump = None;
         let mut list = egui::ScrollArea::vertical()
             .id_salt("chapter-list")
@@ -1134,7 +1143,7 @@ impl Library {
                 if mobile_ui::list_row(
                     ui,
                     ("chapter", index),
-                    &toc[index],
+                    &self.reader.toc_title(index),
                     if selected { p.accent } else { p.ink },
                     if selected {
                         p.accent_weak
@@ -1278,18 +1287,6 @@ impl Library {
                     self.drawer = Some(Drawer::Models);
                 }
             }
-            Drawer::AutomaticManga => {
-                if mobile_ui::list_row(ui, "auto-models", "模型与连接", p.accent, p.accent_weak)
-                    .clicked()
-                {
-                    self.drawer_parent = self.drawer;
-                    self.drawer = Some(Drawer::Models);
-                    return;
-                }
-                let (layout, style) = self.models.manga_options();
-                self.automatic_manga
-                    .show(ui, layout, style, || self.models.manga_service());
-            }
             Drawer::ChapterAnalysis => {
                 if let Some((book, loc)) = self.analysis.content(ui, || self.models.service()) {
                     if self.reader.book_id() == Some(book.as_str()) {
@@ -1381,6 +1378,56 @@ impl Library {
         }
         ui.add_space(12.0);
         ui.separator();
+        if mobile_ui::list_row(
+            ui,
+            "reader-cast",
+            "人物、地点与朗读",
+            p.accent,
+            p.accent_weak,
+        )
+        .clicked()
+        {
+            self.drawer = None;
+            self.drawer_parent = None;
+            self.insights.open = true;
+        }
+        if self.reader.is_open() {
+            crate::ui::section_header(ui, p, "自动创作", None);
+            for mode in [
+                crate::adaptation::Mode::Manga,
+                crate::adaptation::Mode::Short,
+                crate::adaptation::Mode::Motion,
+            ] {
+                if mobile_ui::list_row(ui, mode.title(), mode.title(), p.ink, p.surface2).clicked()
+                {
+                    if let Some(id) = self.reader.book_id() {
+                        if mode == crate::adaptation::Mode::Manga
+                            && !self.automatic_manga.open(
+                                ui.ctx(),
+                                id,
+                                self.reader.book_title(),
+                                self.reader.chapter_index(),
+                                self.reader.chapter_count() as u32,
+                            )
+                        {
+                            self.notice = Some("另一个自动漫画项目仍在运行。".into());
+                            return;
+                        }
+                        self.adaptation.close(&mut self.insights);
+                        self.adaptation.open(mode, id);
+                        self.drawer = None;
+                        self.drawer_parent = None;
+                        self.controls = false;
+                        return;
+                    }
+                }
+            }
+        }
+        if mobile_ui::list_row(ui, "guide", "重新查看操作提示", p.ink, p.surface2).clicked()
+        {
+            self.drawer = None;
+            self.guide.restart();
+        }
         for (label, entries) in [
             (
                 "AI 引擎",
@@ -1395,7 +1442,6 @@ impl Library {
                 &[
                     ("章节分析", Drawer::ChapterAnalysis),
                     ("插件", Drawer::Plugins),
-                    ("自动漫画项目", Drawer::AutomaticManga),
                     ("漫画与画风", Drawer::Manga),
                     ("翻译服务", Drawer::Translation),
                     ("联网搜索", Drawer::WebSearch),
@@ -1412,11 +1458,7 @@ impl Library {
                             return;
                         };
                         let index = self.reader.chapter_index();
-                        let title = self
-                            .reader
-                            .toc()
-                            .get(index as usize)
-                            .map_or("", String::as_str);
+                        let title = self.reader.chapter_title();
                         self.analysis.prepare(
                             book,
                             self.reader.loc().unwrap_or(Loc {
@@ -1425,24 +1467,6 @@ impl Library {
                             }),
                             title,
                         );
-                    }
-                    if tab == Drawer::AutomaticManga {
-                        if let Some(book_id) = self.reader.book_id() {
-                            if !self.automatic_manga.open(
-                                ui.ctx(),
-                                book_id,
-                                self.reader.book_title(),
-                                self.reader.chapter_index(),
-                                self.reader.toc().len() as u32,
-                            ) {
-                                self.notice =
-                                    Some("另一本书正在生成，请等待当前任务结束后再切换。".into());
-                                return;
-                            }
-                        } else {
-                            self.notice = Some("请先打开一本小说。".into());
-                            return;
-                        }
                     }
                     if tab == Drawer::Network {
                         self.peers.refresh(ui.ctx());
@@ -1462,62 +1486,45 @@ impl Library {
         }
     }
 
-    fn selection_toolbar(&mut self, root: &mut egui::Ui, bounds: egui::Rect) {
-        let Some(anchor) = self.reader.selection_anchor() else {
-            return;
-        };
+    fn selection_toolbar(&mut self, root: &mut egui::Ui, rect: egui::Rect) {
         let night = self.reader_chrome_is_dark();
         let p = theme::palette(night);
-        let tokens = theme::Tokens::android(1.0);
-        let Some(rect) = mobile_ui::selection_menu_rect(bounds, anchor) else {
-            return;
-        };
-        let width = rect.width();
-        let area = egui::Area::new(egui::Id::new("android-selection-menu"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(rect.min)
-            .default_size(rect.size())
-            .constrain_to(bounds)
-            .fade_in(false);
-        let result = area
-            .show(root.ctx(), |ui| {
-                *ui.visuals_mut() = theme::visuals_with_tokens(night, tokens);
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0_f32, p.line))
-                    .corner_radius(tokens.radius_md)
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 4],
-                        blur: 12,
-                        spread: 0,
-                        color: egui::Color32::from_black_alpha(tokens.shadow_alpha),
-                    })
-                    .inner_margin(3)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.horizontal(|ui| {
-                            let mut chosen = None;
-                            for (index, label) in
-                                ["高亮", "批注", "翻译", "复制"].into_iter().enumerate()
-                            {
-                                if ui
-                                    .add_sized(
-                                        [(width - 8.0) / 4.0, tokens.touch_min.max(44.0)],
-                                        egui::Button::new(
-                                            RichText::new(label).size(14.0).color(p.ink),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .clicked()
-                                {
-                                    chosen = Some(index);
-                                }
-                            }
-                            chosen
-                        })
-                        .inner
-                    })
-                    .inner
+        let mut ui = root.new_child(
+            egui::UiBuilder::new()
+                .id_salt("selection-actions")
+                .max_rect(rect),
+        );
+        ui.set_clip_rect(rect);
+        ui.painter().rect_filled(rect, 0, p.surface);
+        ui.painter().line_segment(
+            [rect.left_top(), rect.right_top()],
+            egui::Stroke::new(1.0_f32, p.line),
+        );
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.spacing_mut().button_padding.x = 3.0;
+        let width = (rect.width() / 4.0).max(48.0);
+        let result = egui::ScrollArea::horizontal()
+            .id_salt("selection-row")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(&mut ui, |ui| {
+                ui.horizontal(|ui| {
+                    let mut chosen = None;
+                    for (index, label) in ["高亮", "批注", "翻译", "复制"].into_iter().enumerate()
+                    {
+                        if ui
+                            .add_sized(
+                                [width, rect.height()],
+                                egui::Button::new(RichText::new(label).size(14.0).color(p.ink))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            chosen = Some(index);
+                        }
+                    }
+                    chosen
+                })
+                .inner
             })
             .inner;
         match result {
@@ -1691,7 +1698,7 @@ impl Library {
         }
     }
 
-    fn reader_controls(&mut self, root: &mut egui::Ui, bounds: egui::Rect, opacity: f32) {
+    fn reader_controls(&mut self, root: &mut egui::Ui, bounds: egui::Rect) {
         let night = self.reader_chrome_is_dark();
         let p = theme::palette(night);
         let tokens = theme::Tokens::android(1.0);
@@ -1709,11 +1716,6 @@ impl Library {
             );
             *ui.visuals_mut() = theme::visuals_with_tokens(night, tokens);
             ui.set_clip_rect(rect);
-            ui.set_opacity(opacity);
-            if !self.controls || self.drawer.is_some() || self.drawn_drawer.is_some() {
-                ui.visuals_mut().disabled_alpha = 1.0;
-                ui.disable();
-            }
             let painter = ui.painter();
             painter.rect_filled(rect, 0, p.surface);
             if is_top {
@@ -1767,29 +1769,37 @@ impl Library {
                     egui::Stroke::new(1.0_f32, p.line),
                 );
                 if self.reader.is_open() {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().button_padding.x = 3.0;
-                        let width = ((ui.available_width() - 4.0 * ui.spacing().item_spacing.x)
-                            / 5.0)
-                            .max(1.0);
-                        for (tab, label) in [
-                            (Drawer::Contents, "目录"),
-                            (Drawer::Bookmarks, "书签"),
-                            (Drawer::Search, "搜索"),
-                            (Drawer::Settings, "设置"),
-                            (Drawer::Assistant, "AI"),
-                        ] {
-                            let mut button =
-                                egui::Button::new(RichText::new(label).size(14.0).color(p.ink))
+                    egui::ScrollArea::horizontal()
+                        .id_salt("reader-action-tabs")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(&mut ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().button_padding.x = 3.0;
+                                let width = ((ui.available_width()
+                                    - 4.0 * ui.spacing().item_spacing.x)
+                                    / 5.0)
+                                    .max(46.0);
+                                for (tab, label) in [
+                                    (Drawer::Contents, "目录"),
+                                    (Drawer::Bookmarks, "书签"),
+                                    (Drawer::Search, "搜索"),
+                                    (Drawer::Settings, "设置"),
+                                    (Drawer::Assistant, "AI"),
+                                ] {
+                                    let mut button = egui::Button::new(
+                                        RichText::new(label).size(14.0).color(p.ink),
+                                    )
                                     .frame(false);
-                            if tab == Drawer::Assistant {
-                                button = button.fill(p.accent_weak).stroke(egui::Stroke::NONE);
-                            }
-                            if ui.add_sized([width, 48.0], button).clicked() {
-                                self.set_drawer(tab);
-                            }
-                        }
-                    });
+                                    if tab == Drawer::Assistant {
+                                        button =
+                                            button.fill(p.accent_weak).stroke(egui::Stroke::NONE);
+                                    }
+                                    if ui.add_sized([width, 48.0], button).clicked() {
+                                        self.set_drawer(tab);
+                                    }
+                                }
+                            })
+                        });
                 } else {
                     ui.horizontal(|ui| {
                         let current = self.comic.page_index();
@@ -1877,27 +1887,103 @@ impl Library {
                 .show_inside(root, |ui| self.shelf(ui));
             return;
         }
-        let bounds = root.max_rect();
-        let opacity = root.ctx().animate_bool_with_time_and_easing(
-            egui::Id::new("android-reader-controls"),
-            self.controls,
-            0.16,
-            egui::emath::easing::cubic_out,
+        if let Some(text) = self.notice.clone() {
+            egui::TopBottomPanel::top("android-reader-notice")
+                .frame(egui::Frame::new().fill(p.surface).inner_margin(6))
+                .show_inside(root, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("关闭").clicked() {
+                            self.notice = None;
+                        }
+                        ui.add(egui::Label::new(RichText::new(text).color(p.danger)).truncate());
+                    });
+                });
+        }
+        let mut left;
+        let root = if let Some(mode) = self.adaptation.mode.filter(|_| self.reader.is_open()) {
+            let mut bounds = root.available_rect_before_wrap();
+            let p = theme::palette(self.night);
+            let width = bounds.width();
+            let right = egui::SidePanel::right("android-creation")
+                .default_width(width * 0.50)
+                .width_range(width * 0.40..=width * 0.62)
+                .frame(egui::Frame::new().fill(p.surface).inner_margin(8))
+                .show_inside(root, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(mode.title());
+                        if ui.button("收起").clicked() {
+                            self.adaptation.close(&mut self.insights);
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("creation-content")
+                        .show(ui, |ui| {
+                            if mode == crate::adaptation::Mode::Manga {
+                                self.automatic_manga.preview(ui, &mut self.insights);
+                                let (layout, style) = self.models.manga_options();
+                                self.automatic_manga.show(
+                                    ui,
+                                    layout,
+                                    style,
+                                    self.insights.auto_voice(),
+                                    || {
+                                        if !self.insights.authorized() {
+                                            self.insights.request_consent();
+                                            return Err("启用后可开始生成。".into());
+                                        }
+                                        self.models.manga_service()
+                                    },
+                                );
+                            } else {
+                                self.adaptation.show(
+                                    ui,
+                                    &mut self.insights,
+                                    || self.reader.scene_source(),
+                                    || self.models.manga_service(),
+                                );
+                            }
+                            if ui.button("配音与角色").clicked() {
+                                self.insights.open = true;
+                            }
+                            if ui.button("模型与连接").clicked() {
+                                self.set_drawer(Drawer::Models);
+                            }
+                        });
+                });
+            bounds.set_right(right.response.rect.left());
+            left = root.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("android-source")
+                    .max_rect(bounds),
+            );
+            left.set_clip_rect(bounds.intersect(root.clip_rect()));
+            &mut left
+        } else {
+            root
+        };
+        let bounds = root.available_rect_before_wrap();
+        let controls = self.controls;
+        let tap_bounds = mobile_ui::tap_rect(bounds, controls);
+        let mut body = root.new_child(
+            egui::UiBuilder::new()
+                .id_salt("reading-body")
+                .max_rect(tap_bounds),
         );
+        body.set_clip_rect(tap_bounds.intersect(root.clip_rect()));
         let paper = if self.reader.is_open() {
             self.reader.paper_color(self.night)
         } else {
             p.bg
         };
-        let blocked = !root.is_enabled() || self.drawer.is_some() || self.drawn_drawer.is_some();
-        let tap_bounds = mobile_ui::tap_rect(bounds, opacity > 0.0);
+        let blocked = !root.is_enabled();
         let selection_menu = self
             .reader
             .selection_anchor()
-            .and_then(|anchor| mobile_ui::selection_menu_rect(bounds, anchor));
+            .map(|_| mobile_ui::selection_bar(tap_bounds));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(paper))
-            .show_inside(root, |ui| {
+            .show_inside(&mut body, |ui| {
                 if self.reader.is_open() {
                     if let Some((chapter, last_page)) =
                         self.reader
@@ -1933,20 +2019,13 @@ impl Library {
                     }
                 }
             });
-        if opacity > 0.0 {
-            self.reader_controls(root, bounds, opacity);
+        if controls {
+            self.reader_controls(root, bounds);
         }
-        if !blocked {
-            self.selection_toolbar(root, bounds);
-        }
-        if let Some(text) = &self.notice {
-            root.painter().text(
-                bounds.center_top() + egui::vec2(0.0, 10.0),
-                egui::Align2::CENTER_TOP,
-                text,
-                egui::FontId::proportional(13.0),
-                p.danger,
-            );
+        if let Some(rect) =
+            selection_menu.filter(|_| !blocked && self.reader.selection_anchor().is_some())
+        {
+            self.selection_toolbar(root, rect);
         }
     }
 }
@@ -1954,11 +2033,23 @@ impl Library {
 impl eframe::App for Library {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll_import(ctx);
+        self.insights.poll(
+            ctx,
+            &mut self.reader,
+            self.adaptation.mode.is_some(),
+            || self.models.service(),
+        );
         self.poll_field(ctx);
         self.models.poll(ctx, &self.android);
-        self.automatic_manga.poll();
+        self.automatic_manga.poll(
+            ctx,
+            self.insights.authorized(),
+            self.adaptation.mode == Some(crate::adaptation::Mode::Manga),
+            self.insights.auto_voice() && self.insights.audio.busy(),
+        );
+        self.adaptation.poll(ctx, &mut self.insights);
         self.analysis.poll();
-        if self.importing.is_none() {
+        if !self.picking && self.parsing.is_none() && self.importing.is_none() {
             if let Some(comic) = self
                 .automatic_manga
                 .take_export()
@@ -2037,9 +2128,19 @@ impl eframe::App for Library {
             self.handles_back && saf::take_reader_back(&self.android).unwrap_or_default();
         // Winit consumes legacy KEYCODE_BACK from NativeActivity before Java receives it.
         let native_back = ctx.input(|input| input.key_released(egui::Key::BrowserBack));
-        if system_back || native_back {
-            if self.drawer.is_some() {
+        let escape =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if system_back || native_back || escape {
+            if self.confirm_import.is_some() {
+                self.decide_import(false);
+            } else if !self.guide.done() {
+                self.guide = crate::ui::Guide::new(true);
+            } else if self.insights.dialog_open() {
+                self.insights.dismiss_dialog();
+            } else if self.drawer.is_some() {
                 self.dismiss_drawer();
+            } else if self.adaptation.mode.is_some() {
+                self.adaptation.close(&mut self.insights);
             } else if !self.reader.clear_selection() {
                 if self.controls {
                     self.controls = false;
@@ -2070,7 +2171,13 @@ impl eframe::App for Library {
         let returning = self.returning.is_some();
         let library_visible = !self.reading() || preparing || reveal.is_some() || returning;
         let p = theme::palette(self.night);
-        let background = if !library_visible && self.reader.is_open() {
+        let tools = self.confirm_import.is_some()
+            || self.drawer.is_some()
+            || self.insights.dialog_open()
+            || !self.guide.done();
+        let background = if tools {
+            theme::palette(self.reader_chrome_is_dark()).bg
+        } else if !library_visible && self.reader.is_open() {
             self.reader.paper_color(self.night)
         } else {
             p.bg
@@ -2085,7 +2192,23 @@ impl eframe::App for Library {
         {
             self.dark_bar_icons = Some(dark_icons);
         }
-        if safe.is_positive() {
+        if safe.is_positive() && tools {
+            let visuals = theme::visuals_with_tokens(
+                self.reader_chrome_is_dark(),
+                theme::Tokens::android(1.0),
+            );
+            mobile_ui::tools_page(ctx, safe, visuals, |ui| {
+                if self.confirm_import.is_some() {
+                    self.import_page(ui);
+                } else if !self.guide.done() {
+                    self.guide.show(ui, true);
+                } else if self.insights.dialog_open() {
+                    self.insights.show(ui, &mut self.reader);
+                } else if let Some(tab) = self.drawer {
+                    self.drawer(ui, tab);
+                }
+            });
+        } else if safe.is_positive() {
             if library_visible {
                 let mut ui = opening::scene(
                     ctx,
@@ -2124,17 +2247,14 @@ impl eframe::App for Library {
                     self.show_scene(&mut ui, true);
                 }
             }
-            self.drawer(ctx, safe);
         }
         if let Some(command) = self.reader.inline_image_request() {
             if !self.send(command) {
                 self.reader.inline_image_failed();
             }
         }
-        let handles_back = self.opening.is_some()
-            || self.reading()
-            || self.drawer.is_some()
-            || self.drawn_drawer.is_some();
+        let handles_back =
+            tools || self.drawer.is_some() || self.opening.is_some() || self.reading();
         if self.handles_back != handles_back
             && saf::set_handles_back(&self.android, handles_back).is_ok()
         {
@@ -2150,6 +2270,8 @@ impl eframe::App for Library {
             Preferences {
                 night: self.night,
                 contents: false,
+                guide_done: self.guide.done(),
+                cli_enabled: false,
                 compact: false,
                 nav_expanded: true,
                 font_size,

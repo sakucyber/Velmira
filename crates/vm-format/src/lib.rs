@@ -9,15 +9,13 @@ mod txt;
 pub use cbz::{CbzPage, CbzReader};
 pub use epub::{parse_epub, read_epub, EpubIllustration, EpubImage, EpubReader, ParsedEpub};
 pub use fb2::{parse_fb2, read_fb2, ParsedFb2};
-pub use txt::{
-    parse_txt, parse_txt_detailed, read_txt, read_txt_detailed, ParsedTxt, MAX_TXT_BYTES,
-};
+pub use txt::{parse_txt, parse_txt_detailed, read_txt, read_txt_detailed, ParsedTxt, TxtReader};
 pub use vm_core::{ImportedChapter, ImportedText, TxtEncoding};
 
 #[derive(Debug, thiserror::Error)]
 pub enum FormatError {
-    #[error("TXT 文件超过 64 MiB 上限")]
-    TooLarge,
+    #[error("导入过程中 TXT 文件已更改，请重新导入")]
+    TxtChanged,
     #[error("文件内容为空（解码后无有效文本）")]
     Empty,
     #[error("无法读取文件：{0}")]

@@ -1,15 +1,17 @@
 package dev.velmira.nativeapp;
 
 import android.app.NativeActivity;
-import android.app.AlertDialog;
+import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
-import android.content.DialogInterface;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
+import android.media.AudioTrack;
+import android.media.AudioFormat;
+import android.media.AudioAttributes;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
@@ -25,7 +27,9 @@ import android.view.WindowManager;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import android.widget.EditText;
-import android.widget.FrameLayout;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -34,11 +38,14 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class MainActivity extends NativeActivity {
     private static final int BOOK_REQUEST = 1024;
+    private static final int EDIT_REQUEST = 1025;
     private static final String TAG = "Velmira";
     private static final int MAX_STEM_BYTES = 240;
     private static final long MIB = 1024L * 1024L;
@@ -52,8 +59,12 @@ public final class MainActivity extends NativeActivity {
     private boolean readerBack;
     private File preparedBook;
     private String importResult;
-    private volatile String textResult;
-    private AlertDialog textDialog;
+    private final AtomicReference<String> textResult = new AtomicReference<>();
+    private CountDownLatch decision;
+    private String importPrompt;
+    private boolean approved;
+    // Keep notes, credentials and large model configurations out of Intent extras.
+    private static EditRequest editing;
     private boolean lightTheme;
     private volatile long safeInsets;
 
@@ -186,61 +197,120 @@ public final class MainActivity extends NativeActivity {
         });
     }
 
+    private static final class EditRequest {
+        final String title;
+        final String value;
+        final int kind;
+        final int limit;
+        final boolean light;
+        String answer;
+        EditRequest(String title, String value, int kind, int limit, boolean light) {
+            this.title = title;
+            this.value = value;
+            this.kind = kind;
+            this.limit = limit;
+            this.light = light;
+        }
+    }
+
     private void showTextField(String title, String value, int kind, int limit) {
-        if (isFinishing() || isDestroyed() || textDialog != null) {
-            textResult = "cancel";
+        if (isFinishing() || isDestroyed() || editing != null) {
+            textResult.set("cancel");
             return;
         }
-        int dialogTheme = lightTheme
-            ? android.R.style.Theme_Material_Light_Dialog_Alert
-            : android.R.style.Theme_Material_Dialog_Alert;
-        AlertDialog.Builder builder = new AlertDialog.Builder(this, dialogTheme);
-        EditText field = new EditText(builder.getContext());
-        int type = InputType.TYPE_CLASS_TEXT;
-        if (kind == 1) {
-            type |= InputType.TYPE_TEXT_VARIATION_URI;
-        } else if (kind == 2) {
-            type |= InputType.TYPE_TEXT_VARIATION_PASSWORD;
-        } else if (kind == 3) {
-            type |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+        editing = new EditRequest(title, value, kind, limit, lightTheme);
+        try {
+            startActivityForResult(new Intent(this, TextEditor.class), EDIT_REQUEST);
+        } catch (RuntimeException e) {
+            editing = null;
+            textResult.set("cancel");
+            Log.w(TAG, "Unable to open the text editor", e);
         }
-        field.setSingleLine(kind != 3);
-        field.setInputType(type);
-        field.setFilters(new InputFilter[] { new InputFilter.LengthFilter(limit) });
-        field.setText(value);
-        field.setSelection(field.length());
-        FrameLayout container = new FrameLayout(builder.getContext());
-        int padding = Math.round(24 * getResources().getDisplayMetrics().density);
-        container.setPadding(padding, 0, padding, 0);
-        container.addView(field, new FrameLayout.LayoutParams(-1, -2));
-        String[] reply = { "cancel" };
-        textDialog = builder
-            .setTitle(title)
-            .setView(container)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("确定", new DialogInterface.OnClickListener() {
-                @Override
-                public void onClick(DialogInterface dialog, int which) {
-                    reply[0] = "ok\n" + field.getText();
-                }
-            })
-            .create();
-        textDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
-            @Override
-            public void onDismiss(DialogInterface dialog) {
-                textDialog = null;
-                textResult = reply[0];
+    }
+
+    // A dedicated, non-exported page lets Android own IME focus, composing text
+    // and Back while keeping the native reader's input queue independent.
+    public static final class TextEditor extends Activity {
+        @Override
+        protected void onCreate(Bundle state) {
+            EditRequest request = editing;
+            boolean light = request == null || request.light;
+            setTheme(light ? android.R.style.Theme_Material_Light_NoActionBar
+                : android.R.style.Theme_Material_NoActionBar);
+            super.onCreate(state);
+            if (request == null) {
+                finish();
+                return;
             }
-        });
-        field.requestFocus();
-        textDialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-        textDialog.show();
+            int bg = light ? 0xfff8f5ee : 0xff1b2221;
+            int ink = light ? 0xff263b37 : 0xfff4eee2;
+            int accent = light ? 0xff116954 : 0xff9adabf;
+            int pad = Math.round(16 * getResources().getDisplayMetrics().density);
+            LinearLayout page = new LinearLayout(this);
+            page.setOrientation(LinearLayout.VERTICAL);
+            page.setBackgroundColor(bg);
+            page.setPadding(pad, pad, pad, pad);
+            page.setFitsSystemWindows(true);
+            if (request.kind == 2) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
+
+            LinearLayout header = new LinearLayout(this);
+            header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            Button back = new Button(this, null, android.R.attr.borderlessButtonStyle);
+            back.setText("取消");
+            back.setTextColor(ink);
+            back.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) { finish(); }
+            });
+            header.addView(back);
+            TextView title = new TextView(this);
+            title.setText(request.title);
+            title.setTextColor(ink);
+            title.setGravity(android.view.Gravity.CENTER);
+            title.setTextSize(18);
+            title.setSingleLine(true);
+            title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            header.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+            Button done = new Button(this, null, android.R.attr.borderlessButtonStyle);
+            done.setText("确定");
+            done.setTextColor(accent);
+            header.addView(done);
+            page.addView(header, new LinearLayout.LayoutParams(-1, -2));
+            EditText field = new EditText(this);
+            field.setSaveEnabled(false);
+            field.setTextColor(ink);
+            field.setTextSize(17);
+            field.setSingleLine(request.kind != 3);
+            int type = InputType.TYPE_CLASS_TEXT;
+            if (request.kind == 1) {
+                type |= InputType.TYPE_TEXT_VARIATION_URI;
+            } else if (request.kind == 2) {
+                type |= InputType.TYPE_TEXT_VARIATION_PASSWORD;
+            } else if (request.kind == 3) {
+                type |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+                field.setGravity(android.view.Gravity.TOP | android.view.Gravity.START);
+            }
+            field.setInputType(type);
+            field.setFilters(new InputFilter[] {new InputFilter.LengthFilter(request.limit)});
+            field.setText(request.value);
+            field.setSelection(field.length());
+            field.setContentDescription(request.title);
+            page.addView(field, new LinearLayout.LayoutParams(-1, request.kind == 3 ? -1 : -2));
+            done.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    request.answer = field.getText().toString();
+                    setResult(RESULT_OK);
+                    finish();
+                }
+            });
+            setContentView(page);
+            field.requestFocus();
+        }
     }
 
     public String takeField() {
-        String value = textResult;
-        textResult = null;
-        return value;
+        return textResult.getAndSet(null);
     }
 
     public void copyReaderText(String text) {
@@ -280,6 +350,61 @@ public final class MainActivity extends NativeActivity {
         });
     }
 
+    private AudioTrack speech;
+    private int speechId;
+
+    public synchronized int startSpeech() {
+        if (destroyed) return 0;
+        stopSpeech(speechId);
+        int min = AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT);
+        if (min <= 0) return 0;
+        try {
+            speech = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioFormat(new AudioFormat.Builder()
+                    .setSampleRate(24000)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                .setBufferSizeInBytes(Math.max(min, 9600))
+                .setTransferMode(AudioTrack.MODE_STREAM).build();
+            speech.play();
+            return ++speechId;
+        } catch (RuntimeException e) {
+            stopSpeech(speechId);
+            return 0;
+        }
+    }
+
+    public boolean writeSpeech(int id, byte[] pcm) {
+        AudioTrack track;
+        synchronized (this) {
+            if (id != speechId || speech == null) return false;
+            track = speech;
+        }
+        try {
+            return track.write(pcm, 0, pcm.length, AudioTrack.WRITE_BLOCKING) == pcm.length;
+        } catch (IllegalStateException e) {
+            return false;
+        }
+    }
+
+    public synchronized int speechPosition(int id) {
+        return id == speechId && speech != null ? speech.getPlaybackHeadPosition() : Integer.MAX_VALUE;
+    }
+
+    public synchronized void stopSpeech(int id) {
+        if (id != speechId || speech == null) return;
+        if (speech.getState() == AudioTrack.STATE_INITIALIZED) {
+            speech.pause();
+            speech.flush();
+        }
+        speech.release();
+        speech = null;
+    }
+
     public void beginBookImport() {
         synchronized (this) {
             if (importing || destroyed) {
@@ -311,6 +436,11 @@ public final class MainActivity extends NativeActivity {
     }
 
     public synchronized String takeBookImport() {
+        if (importPrompt != null) {
+            String prompt = importPrompt;
+            importPrompt = null;
+            return "confirm\n" + prompt;
+        }
         if (preparedBook == null && importResult == null) {
             return null;
         }
@@ -324,6 +454,13 @@ public final class MainActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == EDIT_REQUEST) {
+            EditRequest request = editing;
+            editing = null;
+            textResult.set(resultCode == RESULT_OK && request != null && request.answer != null
+                ? "ok\n" + request.answer : "cancel");
+            return;
+        }
         if (requestCode != BOOK_REQUEST) {
             return;
         }
@@ -347,6 +484,8 @@ public final class MainActivity extends NativeActivity {
     private void importBook(Uri uri) {
         try {
             completeImport(copyBook(uri), null);
+        } catch (ImportCancelled ignored) {
+            completeImport(null, "cancel");
         } catch (IOException | RuntimeException exception) {
             Log.w(TAG, "Unable to read the selected book", exception);
             String message = exception.getMessage();
@@ -356,12 +495,11 @@ public final class MainActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
-        if (textDialog != null) {
-            textDialog.dismiss();
-        }
+        editing = null;
         File unclaimedBook;
         synchronized (this) {
             destroyed = true;
+            stopSpeech(speechId);
             unclaimedBook = preparedBook;
             preparedBook = null;
         }
@@ -377,6 +515,55 @@ public final class MainActivity extends NativeActivity {
         }
         preparedBook = file;
         importResult = result;
+    }
+
+    private static final class ImportCancelled extends IOException {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public synchronized void decideBookImport(boolean accept) {
+        if (decision == null) {
+            return;
+        }
+        approved = accept;
+        decision.countDown();
+        decision = null;
+    }
+
+    private void confirmLargeText(String name, long bytes) throws IOException {
+        CountDownLatch pending = new CountDownLatch(1);
+        synchronized (this) {
+            if (destroyed) {
+                throw new ImportCancelled();
+            }
+            decision = pending;
+            approved = false;
+            String size = bytes < 0 ? "文件大小未知" :
+                String.format(Locale.ROOT, "%.1f MiB", (double) bytes / MIB);
+            importPrompt = (name == null ? "TXT" : name) + " · " + size;
+        }
+        // Rust renders the confirmation as a normal page. Only this worker
+        // waits. Activity destruction interrupts it and removes any partial copy.
+        try {
+            pending.await();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new ImportCancelled();
+        }
+        if (!approved) {
+            throw new ImportCancelled();
+        }
+    }
+
+    private static long documentSize(ContentResolver resolver, Uri uri) {
+        try (Cursor cursor = resolver.query(uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) {
+                return cursor.getLong(0);
+            }
+        } catch (IllegalArgumentException | UnsupportedOperationException ignored) {
+            // A document provider can omit the file size.
+        }
+        return -1;
     }
 
     private File copyBook(Uri uri) throws IOException {
@@ -396,9 +583,16 @@ public final class MainActivity extends NativeActivity {
         } else {
             stem = displayName.substring(0, displayName.length() - extension.length() - 1);
         }
-        // Match the limits in the Rust importers.
-        long limitMiB = extension.equals("txt") || extension.equals("fb2") ? 64 : 512;
-        long limit = limitMiB * MIB;
+        boolean text = extension.equals("txt");
+        boolean confirmed = false;
+        if (text) {
+            long size = documentSize(resolver, uri);
+            if (size < 0 || size >= 64 * MIB) {
+                confirmLargeText(displayName, size);
+                confirmed = true;
+            }
+        }
+        long limitMiB = extension.equals("fb2") ? 64 : 512;
 
         File inbox = new File(getCacheDir(), "book-imports");
         if (!inbox.mkdirs() && !inbox.isDirectory()) {
@@ -424,7 +618,11 @@ public final class MainActivity extends NativeActivity {
                             break;
                         }
                         total += count;
-                        if (total > limit) {
+                        if (text && !confirmed && total >= 64 * MIB) {
+                            confirmLargeText(displayName, total);
+                            confirmed = true;
+                        }
+                        if (!text && total > limitMiB * MIB) {
                             throw new IOException("The selected file exceeds the " + limitMiB + " MiB limit.");
                         }
                         output.write(buffer, 0, count);
